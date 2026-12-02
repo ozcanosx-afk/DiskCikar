@@ -79,7 +79,17 @@ Windows hizmetleri masaüstünde pencere gösteremez. Diski kullanan *tüm* prog
 
 Takılabilecek tanıtıcılar (ör. senkron borular) ayrı bir iş parçacığında zaman aşımıyla sorgulanır; tarama donmaz.
 
+Belleğe eşlenmiş dosyalar (önizleme, küçük resim, yüklü DLL) da taranır; bunlar tanıtıcı olmadan da diski tutabilir. İçine bakılamayan korumalı süreçler (ör. Defender) çıkarma başarısız olursa ayrıca listelenir.
+
 Hata günlüğü: `%LOCALAPPDATA%\DiskCikar\hata.log`
+
+### Tanı modu
+
+Bir disk bir türlü çıkmıyorsa, diski tutan her şeyi bir metin dosyasına yazdırabilirsin (diski çıkarmaz). Tam sonuç için yönetici olarak çalıştır:
+
+```powershell
+& "C:\Program Files\DiskCikar\DiskCikar.exe" --tani F,H "$env:USERPROFILE\Desktop\disk-tani.txt"
+```
 
 ## İpucu: yazma önbelleği
 

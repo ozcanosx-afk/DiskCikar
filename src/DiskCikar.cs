@@ -23,8 +23,18 @@ namespace DiskCikar
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            // Lets an elevated instance inspect handles of the System process and other services.
+            Native.EnableDebugPrivilege();
+
+            // Diagnostic mode: DiskCikar.exe --tani F,H rapor.txt  (lists everything holding the drives, no eject)
+            if (args.Length >= 3 && args[0] == "--tani")
+            {
+                Diagnostics.Run(args[1], args[2]);
+                return;
+            }
+
             bool created;
             using (var mutex = new Mutex(true, "Local\\DiskCikar_TekKopya", out created))
             {
@@ -122,6 +132,20 @@ namespace DiskCikar
         public uint Reserved;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct MEMORY_BASIC_INFORMATION // 64-bit layout
+    {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public uint Pad1;
+        public IntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+        public uint Pad2;
+    }
+
     static class Native
     {
         public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
@@ -147,6 +171,44 @@ namespace DiskCikar
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")]
         public static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder buf, ref int size);
         [DllImport("ntdll.dll")] public static extern uint NtQuerySystemInformation(int cls, IntPtr buf, int len, out int returned);
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr VirtualQueryEx(IntPtr process, IntPtr address, out MEMORY_BASIC_INFORMATION info, IntPtr length);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, EntryPoint = "K32GetMappedFileNameW")]
+        public static extern int GetMappedFileName(IntPtr process, IntPtr address, StringBuilder name, int size);
+
+        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr l);
+        public delegate bool EnumWindowsProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder buf, int max);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+
+        [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool LookupPrivilegeValue(string system, string name, out long luid);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES newState, int len, IntPtr prev, IntPtr retLen);
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        struct TOKEN_PRIVILEGES { public int Count; public long Luid; public int Attributes; }
+
+        public static void EnableDebugPrivilege()
+        {
+            try
+            {
+                IntPtr token;
+                if (!OpenProcessToken(GetCurrentProcess(), 0x0028, out token)) return; // ADJUST_PRIVILEGES | QUERY
+                try
+                {
+                    long luid;
+                    if (!LookupPrivilegeValue(null, "SeDebugPrivilege", out luid)) return;
+                    var tp = new TOKEN_PRIVILEGES();
+                    tp.Count = 1;
+                    tp.Luid = luid;
+                    tp.Attributes = 2; // SE_PRIVILEGE_ENABLED
+                    AdjustTokenPrivileges(token, false, ref tp, Marshal.SizeOf(typeof(TOKEN_PRIVILEGES)), IntPtr.Zero, IntPtr.Zero);
+                }
+                finally { CloseHandle(token); }
+            }
+            catch { }
+        }
 
         [DllImport("setupapi.dll", SetLastError = true, EntryPoint = "SetupDiGetClassDevsW", CharSet = CharSet.Unicode)]
         public static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr enumerator, IntPtr hwnd, int flags);
@@ -320,16 +382,18 @@ namespace DiskCikar
         public int Pid;
         public string Name = "?";
         public List<string> Files = new List<string>();
-        public bool IsExplorer, IsSystem, Gone;
+        public bool IsExplorer, IsSystem, IsSelf, Gone;
         public string Services, ServiceToStop, ServiceDisplay;
 
-        public bool CanAct { get { return !Gone && (!IsSystem || ServiceToStop != null); } }
+        public bool CanAct { get { return !Gone && !IsSelf && (!IsSystem || ServiceToStop != null); } }
 
         public string Detail
         {
             get
             {
                 string files = Files.Count == 0 ? "" : Files[0] + (Files.Count > 1 ? "   (+" + (Files.Count - 1) + " dosya daha)" : "");
+                if (IsSelf) return "Disk Çıkar'ın kendisi (çıkarmadan önce serbest bırakılır) · " + files;
+                if (Pid == 4) return "Windows çekirdeği, kapatılamaz · " + files;
                 if (IsExplorer) return "Dosya Gezgini · " + files;
                 if (IsSystem)
                 {
@@ -419,6 +483,14 @@ namespace DiskCikar
 
         public static List<Holder> Scan(List<char> letters)
         {
+            List<string> unused;
+            return Scan(letters, out unused);
+        }
+
+        // inaccessible: names of processes whose handles could not be inspected (e.g. protected processes).
+        public static List<Holder> Scan(List<char> letters, out List<string> inaccessible)
+        {
+            var blocked = new HashSet<int>();
             var holders = new Dictionary<int, Holder>();
             var prefixes = new List<KeyValuePair<string, char>>();
             foreach (char l in letters)
@@ -442,13 +514,70 @@ namespace DiskCikar
                 finally { p.Dispose(); }
             }
 
-            // 2) Open file and folder handles on the disk.
-            try { ScanHandles(prefixes, holders, self); }
+            // 2) Open file and folder handles on the disk (including the System process and this program).
+            try { ScanHandles(prefixes, holders, self, blocked); }
+            catch (Exception ex) { Log.Write(ex); }
+
+            // 3) Files mapped into memory (previews, thumbnails, loaded DLLs) – these hold a disk without a handle.
+            try { ScanMappedFiles(prefixes, holders, self); }
             catch (Exception ex) { Log.Write(ex); }
 
             var list = holders.Values.ToList();
             foreach (Holder h in list) Enrich(h);
+
+            inaccessible = new List<string>();
+            foreach (int pid in blocked)
+            {
+                try { using (Process p = Process.GetProcessById(pid)) inaccessible.Add(p.ProcessName + " (" + pid + ")"); }
+                catch { }
+            }
+            inaccessible.Sort(StringComparer.OrdinalIgnoreCase);
             return list.Where(h => !h.Gone).OrderBy(h => h.IsSystem).ThenBy(h => h.Name).ToList();
+        }
+
+        static void ScanMappedFiles(List<KeyValuePair<string, char>> prefixes, Dictionary<int, Holder> holders, int self)
+        {
+            if (prefixes.Count == 0) return;
+            int mbiSize = Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION));
+            foreach (Process p in Process.GetProcesses())
+            {
+                int pid = p.Id;
+                p.Dispose();
+                if (pid <= 4) continue;
+                IntPtr ph = Native.OpenProcess(0x0400 | 0x0010, false, pid); // QUERY_INFORMATION | VM_READ
+                if (ph == IntPtr.Zero) continue;
+                try
+                {
+                    long addr = 0;
+                    var name = new StringBuilder(1024);
+                    for (int guard = 0; guard < 400000; guard++)
+                    {
+                        MEMORY_BASIC_INFORMATION mbi;
+                        if (Native.VirtualQueryEx(ph, new IntPtr(addr), out mbi, new IntPtr(mbiSize)) == IntPtr.Zero) break;
+                        bool mapped = mbi.State == 0x1000 && (mbi.Type == 0x40000 || mbi.Type == 0x1000000); // COMMIT, MAPPED|IMAGE
+                        if (mapped && mbi.BaseAddress == mbi.AllocationBase)
+                        {
+                            name.Length = 0;
+                            if (Native.GetMappedFileName(ph, mbi.BaseAddress, name, name.Capacity) > 0)
+                            {
+                                string path = name.ToString();
+                                foreach (var pre in prefixes)
+                                {
+                                    if (path.StartsWith(pre.Key + "\\", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        Add(holders, pid, pre.Value + ":" + path.Substring(pre.Key.Length) + "  (bellekte açık)");
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        long next = mbi.BaseAddress.ToInt64() + mbi.RegionSize.ToInt64();
+                        if (next <= addr) break;
+                        addr = next;
+                    }
+                }
+                finally { Native.CloseHandle(ph); }
+            }
         }
 
         public static void Add(Dictionary<int, Holder> holders, int pid, string file)
@@ -489,7 +618,7 @@ namespace DiskCikar
             throw new InvalidOperationException("Tanıtıcı listesi alınamadı.");
         }
 
-        static void ScanHandles(List<KeyValuePair<string, char>> prefixes, Dictionary<int, Holder> holders, int self)
+        static void ScanHandles(List<KeyValuePair<string, char>> prefixes, Dictionary<int, Holder> holders, int self, HashSet<int> blocked)
         {
             if (prefixes.Count == 0) return;
             using (var fs = new FileStream(Application.ExecutablePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
@@ -518,7 +647,7 @@ namespace DiskCikar
                         var e = (HANDLE_ENTRY)Marshal.PtrToStructure(new IntPtr(baseAddr + i * esz), typeof(HANDLE_ENTRY));
                         if (e.ObjectTypeIndex != fileType) continue;
                         long pid = e.UniqueProcessId.ToInt64();
-                        if (pid <= 4 || pid == self) continue;
+                        if (pid == 0) continue;
 
                         IntPtr ph;
                         if (!procs.TryGetValue(pid, out ph))
@@ -526,7 +655,7 @@ namespace DiskCikar
                             ph = Native.OpenProcess(0x40, false, (int)pid); // PROCESS_DUP_HANDLE
                             procs[pid] = ph;
                         }
-                        if (ph == IntPtr.Zero) continue;
+                        if (ph == IntPtr.Zero) { blocked.Add((int)pid); continue; }
 
                         IntPtr dup;
                         if (!Native.DuplicateHandle(ph, e.HandleValue, me, out dup, 0, false, 2)) continue; // SAME_ACCESS
@@ -571,8 +700,9 @@ namespace DiskCikar
             }
             catch { h.Name = "PID " + h.Pid; h.Gone = true; return; }
 
+            if (h.Pid == Process.GetCurrentProcess().Id) { h.IsSelf = true; h.IsSystem = true; return; }
             string lower = h.Name.ToLowerInvariant();
-            bool critical = Critical.Contains(lower);
+            bool critical = Critical.Contains(lower) || h.Pid == 4;
             h.IsExplorer = lower == "explorer" && session > 0;
             if (session == 0 || critical)
             {
@@ -634,6 +764,7 @@ namespace DiskCikar
         public int VetoType;
         public string VetoName;
         public List<Holder> Holders = new List<Holder>();
+        public List<string> Inaccessible = new List<string>();
     }
 
     static class Ejector
@@ -644,7 +775,7 @@ namespace DiskCikar
             Interlocked.Increment(ref FloatBar.PauseCount);
             try
             {
-                for (int attempt = 0; attempt < 3; attempt++)
+                for (int attempt = 0; attempt < 4; attempt++)
                 {
                     int dev;
                     if (Native.CM_Locate_DevNodeW(out dev, d.EjectInstanceId, 0) != 0) { res.Success = true; return res; } // already gone
@@ -654,7 +785,7 @@ namespace DiskCikar
                     if ((cr == 0 && veto == 0) || veto == 13) { res.Success = true; return res; } // 13 = already removed
                     res.VetoType = veto;
                     res.VetoName = name.ToString();
-                    Thread.Sleep(1200);
+                    if (attempt < 3) Thread.Sleep(1000 * (attempt + 1)); // components often let go within a few seconds
                 }
                 return res;
             }
@@ -711,6 +842,45 @@ namespace DiskCikar
         }
     }
 
+    static class Diagnostics
+    {
+        // Writes a plain-text report of everything holding the given drives. Never ejects.
+        public static void Run(string lettersArg, string outFile)
+        {
+            var sb = new StringBuilder();
+            try
+            {
+                List<char> letters = lettersArg.Split(',', ';', ' ')
+                    .Where(s => s.Trim().Length > 0).Select(s => char.ToUpperInvariant(s.Trim()[0])).Distinct().ToList();
+                sb.AppendLine("Disk Çıkar tanı raporu · " + DateTime.Now.ToString("s"));
+                sb.AppendLine("Sürücüler: " + string.Join(", ", letters.Select(c => c + ":").ToArray()));
+                bool admin = new System.Security.Principal.WindowsPrincipal(System.Security.Principal.WindowsIdentity.GetCurrent())
+                    .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                sb.AppendLine("Yönetici: " + (admin ? "evet" : "hayır"));
+                foreach (ExtDisk d in DiskScanner.Scan().Where(d => d.Letters.Any(letters.Contains)))
+                    sb.AppendLine("Disk: " + d.FriendlyName + " | çıkarılacak aygıt: " + d.EjectInstanceId);
+                sb.AppendLine("Açık Dosya Gezgini pencereleri: " + ShellHelper.ExplorerFolderWindows().Count);
+                sb.AppendLine();
+
+                List<string> inaccessible;
+                var sw = Stopwatch.StartNew();
+                List<Holder> holders = HandleScanner.Scan(letters, out inaccessible);
+                sb.AppendLine("Tarama süresi: " + sw.ElapsedMilliseconds + " ms");
+                sb.AppendLine("Diski kullananlar: " + holders.Count);
+                foreach (Holder h in holders)
+                {
+                    sb.AppendLine("  " + h.Name + " (PID " + h.Pid + ") · " + (h.IsSelf ? "kendisi" : h.IsSystem ? "sistem" : h.IsExplorer ? "gezgin" : "program") +
+                                  (h.Services != null ? " · hizmetler: " + h.Services : ""));
+                    foreach (string f in h.Files) sb.AppendLine("      " + f);
+                }
+                sb.AppendLine();
+                sb.AppendLine("İçine bakılamayan süreçler: " + (inaccessible.Count == 0 ? "yok" : string.Join(", ", inaccessible.ToArray())));
+            }
+            catch (Exception ex) { sb.AppendLine("HATA: " + ex); }
+            try { File.WriteAllText(outFile, sb.ToString(), new UTF8Encoding(true)); } catch { }
+        }
+    }
+
     static class ShellHelper
     {
         // Closes File Explorer windows that show a folder on the given drives. Must run on an STA thread.
@@ -741,9 +911,50 @@ namespace DiskCikar
                 {
                     try { w.Quit(); closed++; } catch { }
                 }
+                foreach (object w in toClose) { try { Marshal.FinalReleaseComObject(w); } catch { } }
+                try { Marshal.FinalReleaseComObject(windows); Marshal.FinalReleaseComObject(shell); } catch { }
             }
             catch (Exception ex) { Log.Write(ex); }
+            ReleaseComLeftovers();
             return closed;
+        }
+
+        // An elevated process usually cannot see Explorer windows through Shell.Application,
+        // so this fallback closes every File Explorer folder window instead (WM_CLOSE, like clicking X).
+        public static List<IntPtr> ExplorerFolderWindows()
+        {
+            var explorerPids = new HashSet<int>();
+            foreach (Process p in Process.GetProcessesByName("explorer")) { explorerPids.Add(p.Id); p.Dispose(); }
+            var found = new List<IntPtr>();
+            Native.EnumWindows((h, l) =>
+            {
+                var cls = new StringBuilder(64);
+                Native.GetClassName(h, cls, cls.Capacity);
+                string c = cls.ToString();
+                if (c == "CabinetWClass" || c == "ExploreWClass")
+                {
+                    int pid;
+                    Native.GetWindowThreadProcessId(h, out pid);
+                    if (explorerPids.Contains(pid)) found.Add(h);
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        public static int CloseAllExplorerFolderWindows()
+        {
+            List<IntPtr> wins = ExplorerFolderWindows();
+            foreach (IntPtr h in wins) Native.PostMessage(h, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+            return wins.Count;
+        }
+
+        // Shell objects can keep folders on the disk open inside this process until they are collected.
+        public static void ReleaseComLeftovers()
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
         }
     }
 
@@ -1242,10 +1453,15 @@ namespace DiskCikar
                     lblStatus.Text = "Tarama yapılamadı (" + err.Message + "). Yine de “Diski çıkar”ı deneyebilirsin.";
                     return;
                 }
-                if (holders.Count == 0)
+                // Windows itself makes Explorer and system components let go during an eject,
+                // so only ordinary programs (which may have unsaved work) stop the automatic eject.
+                bool onlyAutoReleasing = holders.All(h => h.IsSystem || h.IsExplorer);
+                if (onlyAutoReleasing)
                 {
                     if (autoEject) { StartEject(); return; }
-                    lblStatus.Text = "Diski kullanan program bulunamadı. “Diski çıkar”a basabilirsin.";
+                    lblStatus.Text = holders.Count == 0
+                        ? "Diski kullanan program bulunamadı. “Diski çıkar”a basabilirsin."
+                        : "Diski sadece Windows bileşenleri kullanıyor; bunlar çıkarma sırasında genelde kendiliğinden bırakır. “Diski çıkar”a basabilirsin.";
                 }
                 else
                 {
@@ -1285,7 +1501,19 @@ namespace DiskCikar
             if (selected.Count == 0) { lblStatus.Text = "Kapatılacak program seçilmedi."; return; }
 
             List<char> letters = disk.Letters.ToList();
-            if (selected.Any(h => h.IsExplorer)) ShellHelper.CloseExplorerWindows(letters);
+            if (selected.Any(h => h.IsExplorer))
+            {
+                int closed = ShellHelper.CloseExplorerWindows(letters);
+                if (closed == 0)
+                {
+                    int open = ShellHelper.ExplorerFolderWindows().Count;
+                    if (open > 0 && MessageBox.Show(this,
+                            "Hangi Dosya Gezgini penceresinin bu diskte olduğu buradan anlaşılamıyor.\n\n" +
+                            "Açık olan " + open + " Dosya Gezgini penceresinin hepsi kapatılsın mı? (Masaüstü ve görev çubuğu etkilenmez.)",
+                            "Disk Çıkar", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                        ShellHelper.CloseAllExplorerFolderWindows();
+                }
+            }
             var others = selected.Where(h => !h.IsExplorer).ToList();
 
             opId++;
@@ -1364,6 +1592,7 @@ namespace DiskCikar
             StartWatchdog(60, "Çıkarma işlemi yanıt vermedi. Biraz bekleyip tekrar dene.");
             string busyKey = disk.InstanceId;
             FloatBar owner = bar;
+            ShellHelper.ReleaseComLeftovers();
             RunBg(() =>
             {
                 EjectResult r;
@@ -1377,7 +1606,9 @@ namespace DiskCikar
 
                 Thread.Sleep(600);
                 var map = new Dictionary<int, Holder>();
-                foreach (Holder h in HandleScanner.Scan(letters)) map[h.Pid] = h;
+                List<string> inaccessible;
+                foreach (Holder h in HandleScanner.Scan(letters, out inaccessible)) map[h.Pid] = h;
+                r.Inaccessible = inaccessible;
                 foreach (int pid in Ejector.VetoPidsSince(start))
                     if (!map.ContainsKey(pid))
                     {
@@ -1408,9 +1639,12 @@ namespace DiskCikar
                 SetWorking(false, null);
                 string why = r == null ? (err != null ? err.Message : "bilinmeyen hata") : Ejector.VetoText(r.VetoType);
                 if (r != null && (r.VetoType == 3 || r.VetoType == 4) && !string.IsNullOrEmpty(r.VetoName)) why += " (" + r.VetoName + ")";
-                lblStatus.Text = holders.Count > 0
-                    ? "Windows diski çıkaramadı: " + why + ". Aşağıdaki programları kapatıp tekrar dene."
-                    : "Windows diski çıkaramadı: " + why + ". Diski kullanan bir program bulunamadı; birkaç saniye bekleyip “Diski çıkar”a tekrar bas.";
+                string hidden = "";
+                if (r != null && r.Inaccessible != null && r.Inaccessible.Count > 0)
+                    hidden = " İçine bakılamayan korumalı süreçler: " + string.Join(", ", r.Inaccessible.Take(6).ToArray()) + (r.Inaccessible.Count > 6 ? "…" : "") + ".";
+                lblStatus.Text = holders.Any(h => !h.IsSelf)
+                    ? "Windows diski çıkaramadı: " + why + ". Aşağıdaki programları kapatıp tekrar dene." + hidden
+                    : "Windows diski çıkaramadı: " + why + ". Diski kullanan bir program bulunamadı; birkaç saniye bekleyip “Diski çıkar”a tekrar bas." + hidden;
                 bar.RequestRefresh();
             });
         }
