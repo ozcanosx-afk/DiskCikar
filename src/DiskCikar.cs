@@ -1,4 +1,4 @@
-// Disk Çıkar — harici diskler için ekranın üstünde duran güvenli çıkarma düğmesi.
+﻿// Disk Çıkar — harici diskler için ekranın üstünde duran güvenli çıkarma düğmesi.
 // .NET Framework 4.x csc ile derlenir (C# 5).
 using System;
 using System.Collections.Generic;
@@ -31,7 +31,14 @@ namespace DiskCikar
             // Diagnostic mode: DiskCikar.exe --tani F,H rapor.txt  (lists everything holding the drives, no eject)
             if (args.Length >= 3 && args[0] == "--tani")
             {
-                Diagnostics.Run(args[1], args[2]);
+                Diagnostics.Run(args[1], args[2], false);
+                return;
+            }
+
+            // Test mode: same as --tani, then tries to eject (closes nothing) and logs every attempt.
+            if (args.Length >= 3 && (args[0] == "--test-cikar" || args[0] == "--test-zorla"))
+            {
+                Diagnostics.Run(args[1], args[2], true, args[0] == "--test-zorla");
                 return;
             }
 
@@ -88,6 +95,88 @@ namespace DiskCikar
         public static void Save(HashSet<string> s)
         {
             try { File.WriteAllLines(FilePath, s.ToArray()); } catch { }
+        }
+    }
+
+    // Disks that force eject took offline. Windows remembers the offline state, so the next time
+    // such a disk is plugged in it would show up without drive letters. We bring it back online then.
+    static class OfflineStore
+    {
+        static string FilePath { get { return Path.Combine(Log.Dir, "cevrimdisi-diskler.txt"); } }
+        static readonly object gate = new object();
+        static int restoring;
+
+        static ManagementObject FindDisk(string where)
+        {
+            var scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Storage");
+            using (var s = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT * FROM MSFT_Disk WHERE " + where)))
+                foreach (ManagementObject o in s.Get()) return o;
+            return null;
+        }
+
+        // Takes the disk offline so Windows tears down its volumes. Returns the disk's unique id, or null.
+        public static string TakeOffline(int diskNumber, Action<string> log)
+        {
+            try
+            {
+                using (ManagementObject disk = FindDisk("Number = " + diskNumber))
+                {
+                    if (disk == null) { if (log != null) log("Disk " + diskNumber + " depolama listesinde yok"); return null; }
+                    string id = Convert.ToString(disk["UniqueId"]);
+                    lock (gate)
+                    {
+                        var ids = new HashSet<string>(Load(), StringComparer.OrdinalIgnoreCase);
+                        ids.Add(id);
+                        File.WriteAllLines(FilePath, ids.ToArray());
+                    }
+                    // The 3-argument overload is needed: the 2-argument one throws on methods with out parameters.
+                    using (ManagementBaseObject r = disk.InvokeMethod("Offline", null, null))
+                        if (log != null) log("Disk " + diskNumber + " çevrimdışı yapıldı (sonuç " + (r == null ? "?" : Convert.ToString(r["ReturnValue"])) + ")");
+                    return id;
+                }
+            }
+            catch (Exception ex) { Log.Write(ex); if (log != null) log("Çevrimdışı yapılamadı: " + ex.Message); return null; }
+        }
+
+        public static void BringOnline(string uniqueId)
+        {
+            try
+            {
+                using (ManagementObject disk = FindDisk("UniqueId = '" + uniqueId.Replace("\\", "\\\\").Replace("'", "\\'") + "'"))
+                {
+                    if (disk == null) return;
+                    if (Convert.ToBoolean(disk["IsOffline"])) using (disk.InvokeMethod("Online", null, null)) { }
+                    Forget(uniqueId);
+                }
+            }
+            catch (Exception ex) { Log.Write(ex); }
+        }
+
+        static string[] Load()
+        {
+            try { return File.Exists(FilePath) ? File.ReadAllLines(FilePath).Where(l => l.Trim().Length > 0).ToArray() : new string[0]; }
+            catch { return new string[0]; }
+        }
+
+        static void Forget(string id)
+        {
+            lock (gate)
+            {
+                var ids = Load().Where(x => !string.Equals(x, id, StringComparison.OrdinalIgnoreCase)).ToArray();
+                try { if (ids.Length == 0) File.Delete(FilePath); else File.WriteAllLines(FilePath, ids); } catch { }
+            }
+        }
+
+        // Called at startup and on device arrival: brings back online any remembered disk that is connected again.
+        public static void RestoreAsync()
+        {
+            if (Thread.VolatileRead(ref FloatBar.PauseCount) > 0) return; // an eject is running; it handles its own disk
+            if (Load().Length == 0 || Interlocked.Exchange(ref restoring, 1) == 1) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { foreach (string id in Load()) BringOnline(id); }
+                finally { Interlocked.Exchange(ref restoring, 0); }
+            });
         }
     }
 
@@ -159,6 +248,9 @@ namespace DiskCikar
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr h);
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool DeviceIoControl(IntPtr h, uint code, IntPtr inBuf, int inSize, out STORAGE_DEVICE_NUMBER outBuf, int outSize, out int returned, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
+        public static extern bool DeviceIoControlRaw(IntPtr h, uint code, IntPtr inBuf, int inSize, IntPtr outBuf, int outSize, out int returned, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern bool FlushFileBuffers(IntPtr h);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "QueryDosDeviceW")]
         public static extern int QueryDosDevice(string device, StringBuilder target, int max);
         [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
@@ -166,6 +258,10 @@ namespace DiskCikar
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool DuplicateHandle(IntPtr srcProc, IntPtr src, IntPtr dstProc, out IntPtr dst, uint access, bool inherit, uint options);
         [DllImport("kernel32.dll")] public static extern uint GetFileType(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "GetVolumeInformationByHandleW")]
+        public static extern bool GetVolumeInformationByHandle(IntPtr h, StringBuilder name, int nameSize, out uint serial, out uint maxComp, out uint flags, StringBuilder fs, int fsSize);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "GetVolumeInformationW")]
+        public static extern bool GetVolumeInformation(string root, StringBuilder name, int nameSize, out uint serial, out uint maxComp, out uint flags, StringBuilder fs, int fsSize);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "GetFinalPathNameByHandleW")]
         public static extern int GetFinalPathNameByHandle(IntPtr h, StringBuilder buf, int len, int flags);
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")]
@@ -224,7 +320,7 @@ namespace DiskCikar
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
         public static extern int CM_Get_DevNode_Registry_PropertyW(int dev, int prop, out int type, byte[] buf, ref int len, int flags);
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-        public static extern int CM_Request_Device_EjectW(int dev, out int vetoType, StringBuilder vetoName, int len, int flags);
+        public static extern int CM_Request_Device_EjectW(int dev, out int vetoType, [Out] char[] vetoName, int len, int flags);
     }
 
     // ------------------------------------------------------------------ Disk model
@@ -458,6 +554,14 @@ namespace DiskCikar
                         var sb = new StringBuilder(1024);
                         int n = Native.GetFinalPathNameByHandle(mine, sb, sb.Capacity, 2); // VOLUME_NAME_NT
                         if (n > 0 && n < sb.Capacity) p = sb.ToString();
+                        else
+                        {
+                            // Raw volume handles (e.g. indexers reading the NTFS journal) have no file path;
+                            // identify their volume by serial number instead.
+                            uint serial, maxComp, flags;
+                            if (Native.GetVolumeInformationByHandle(mine, null, 0, out serial, out maxComp, out flags, null, 0))
+                                p = "VOLSERIAL:" + serial.ToString("X8");
+                        }
                     }
                 }
                 catch { }
@@ -621,6 +725,13 @@ namespace DiskCikar
         static void ScanHandles(List<KeyValuePair<string, char>> prefixes, Dictionary<int, Holder> holders, int self, HashSet<int> blocked)
         {
             if (prefixes.Count == 0) return;
+            var serials = new Dictionary<string, char>();
+            foreach (var pre in prefixes)
+            {
+                uint serial, maxComp, flags;
+                if (Native.GetVolumeInformation(pre.Value + ":\\", null, 0, out serial, out maxComp, out flags, null, 0))
+                    serials["VOLSERIAL:" + serial.ToString("X8")] = pre.Value;
+            }
             using (var fs = new FileStream(Application.ExecutablePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
                 IntPtr mine = fs.SafeFileHandle.DangerousGetHandle();
@@ -669,6 +780,14 @@ namespace DiskCikar
                         string path = worker.Result;
                         Native.CloseHandle(dup);
                         if (path == null) continue;
+
+                        if (path.StartsWith("VOLSERIAL:"))
+                        {
+                            char letter;
+                            if (serials.TryGetValue(path, out letter))
+                                Add(holders, (int)pid, letter + ":  (birimin tamamı doğrudan açık — ör. dizin oluşturucu, yedekleme, disk aracı)");
+                            continue;
+                        }
 
                         foreach (var pre in prefixes)
                         {
@@ -771,6 +890,11 @@ namespace DiskCikar
     {
         public static EjectResult Eject(ExtDisk d)
         {
+            return Eject(d, null);
+        }
+
+        public static EjectResult Eject(ExtDisk d, Action<string> log)
+        {
             var res = new EjectResult();
             Interlocked.Increment(ref FloatBar.PauseCount);
             try
@@ -778,13 +902,20 @@ namespace DiskCikar
                 for (int attempt = 0; attempt < 4; attempt++)
                 {
                     int dev;
-                    if (Native.CM_Locate_DevNodeW(out dev, d.EjectInstanceId, 0) != 0) { res.Success = true; return res; } // already gone
+                    if (Native.CM_Locate_DevNodeW(out dev, d.EjectInstanceId, 0) != 0)
+                    {
+                        if (log != null) log("Aygıt artık yok: " + d.EjectInstanceId);
+                        res.Success = true;
+                        return res;
+                    }
                     int veto;
-                    var name = new StringBuilder(520);
-                    int cr = Native.CM_Request_Device_EjectW(dev, out veto, name, name.Capacity, 0);
+                    var name = new char[520]; // zero-filled, so the name always ends in a terminator
+                    int cr = Native.CM_Request_Device_EjectW(dev, out veto, name, name.Length - 1, 0);
+                    string vetoName = new string(name.TakeWhile(c => c != '\0').ToArray());
+                    if (log != null) log("Deneme " + (attempt + 1) + ": CR=" + cr + " veto=" + veto + " (" + VetoText(veto) + ") ad=" + vetoName);
                     if ((cr == 0 && veto == 0) || veto == 13) { res.Success = true; return res; } // 13 = already removed
                     res.VetoType = veto;
-                    res.VetoName = name.ToString();
+                    res.VetoName = vetoName;
                     if (attempt < 3) Thread.Sleep(1000 * (attempt + 1)); // components often let go within a few seconds
                 }
                 return res;
@@ -805,6 +936,89 @@ namespace DiskCikar
                 case 0: return "sebep bildirilmedi";
                 default: return "engel kodu " + t;
             }
+        }
+
+        const uint FSCTL_LOCK_VOLUME = 0x00090018, FSCTL_DISMOUNT_VOLUME = 0x00090020;
+
+        // Force eject: write cached data to disk, lock and dismount every volume of the disk,
+        // then eject right away. Programs that still have files open on the disk lose access to them.
+        public static EjectResult ForceEject(ExtDisk d, Action<string> log)
+        {
+            Interlocked.Increment(ref FloatBar.PauseCount);
+            var handles = new List<IntPtr>();
+            try
+            {
+                foreach (char l in d.Letters)
+                {
+                    IntPtr h = Native.CreateFile("\\\\.\\" + l + ":", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); // READ|WRITE, share R|W
+                    if (h == Native.INVALID_HANDLE_VALUE)
+                    {
+                        if (log != null) log(l + ": açılamadı (hata " + Marshal.GetLastWin32Error() + ")");
+                        continue;
+                    }
+                    handles.Add(h);
+                    bool flushed = Native.FlushFileBuffers(h);
+                    int ret;
+                    bool locked = false;
+                    for (int i = 0; i < 10 && !locked; i++)
+                    {
+                        locked = Native.DeviceIoControlRaw(h, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero);
+                        if (!locked) Thread.Sleep(200);
+                    }
+                    int lockErr = locked ? 0 : Marshal.GetLastWin32Error();
+                    bool dismounted = Native.DeviceIoControlRaw(h, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero);
+                    if (log != null)
+                        log(l + ": önbellek yazıldı=" + flushed + " kilit=" + (locked ? "evet" : "hayır (hata " + lockErr + ")") + " birim kapatıldı=" + dismounted);
+                }
+            }
+            finally
+            {
+                foreach (IntPtr h in handles) Native.CloseHandle(h);
+            }
+            try
+            {
+                // Some kernel components keep a reference to the volume even after it is dismounted.
+                // Taking the disk offline makes Windows remove the volumes completely.
+                string offlineId = OfflineStore.TakeOffline(d.DiskNumber, log);
+                if (offlineId != null) Thread.Sleep(1500);
+                EjectResult r = Eject(d, log);
+                if (!r.Success && offlineId != null)
+                {
+                    OfflineStore.BringOnline(offlineId);
+                    if (log != null) log("Çıkarılamadı, disk yeniden çevrimiçi yapıldı");
+                }
+                return r;
+            }
+            finally { Interlocked.Decrement(ref FloatBar.PauseCount); }
+        }
+
+        public static List<string> RecentPnpEvents(DateTime since)
+        {
+            var list = new List<string>();
+            long ms = (long)(DateTime.Now - since).TotalMilliseconds + 5000;
+            foreach (string logName in new[] { "System", "Microsoft-Windows-Kernel-PnP/Configuration" })
+            {
+                try
+                {
+                    string q = "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and TimeCreated[timediff(@SystemTime) <= " + ms + "]]]";
+                    using (var reader = new EventLogReader(new EventLogQuery(logName, PathType.LogName, q)))
+                    {
+                        EventRecord rec;
+                        while ((rec = reader.ReadEvent()) != null)
+                        {
+                            using (rec)
+                            {
+                                string msg = null;
+                                try { msg = rec.FormatDescription(); } catch { }
+                                if (string.IsNullOrEmpty(msg)) msg = rec.ToXml();
+                                list.Add(logName + " #" + rec.Id + ": " + msg.Replace("\r", " ").Replace("\n", " "));
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex) { list.Add(logName + ": okunamadı (" + ex.Message + ")"); }
+            }
+            return list;
         }
 
         // Kernel-PnP event 225: "the application ... with process id N stopped the removal".
@@ -845,7 +1059,12 @@ namespace DiskCikar
     static class Diagnostics
     {
         // Writes a plain-text report of everything holding the given drives. Never ejects.
-        public static void Run(string lettersArg, string outFile)
+        public static void Run(string lettersArg, string outFile, bool eject)
+        {
+            Run(lettersArg, outFile, eject, false);
+        }
+
+        public static void Run(string lettersArg, string outFile, bool eject, bool force)
         {
             var sb = new StringBuilder();
             try
@@ -875,6 +1094,36 @@ namespace DiskCikar
                 }
                 sb.AppendLine();
                 sb.AppendLine("İçine bakılamayan süreçler: " + (inaccessible.Count == 0 ? "yok" : string.Join(", ", inaccessible.ToArray())));
+
+                if (eject)
+                {
+                    sb.AppendLine();
+                    ExtDisk disk = DiskScanner.Scan().FirstOrDefault(d => d.Letters.Any(letters.Contains));
+                    if (disk == null) sb.AppendLine("Çıkarılabilir disk bulunamadı.");
+                    else
+                    {
+                        DateTime start = DateTime.Now;
+                        sw.Restart();
+                        Action<string> logLine = line => sb.AppendLine("  [" + sw.ElapsedMilliseconds + " ms] " + line);
+                        EjectResult r = force ? Ejector.ForceEject(disk, logLine) : Ejector.Eject(disk, logLine);
+                        sb.AppendLine("Çıkarma sonucu: " + (r.Success ? "BAŞARILI" : "BAŞARISIZ · " + Ejector.VetoText(r.VetoType) + " · " + r.VetoName));
+                        if (!r.Success)
+                        {
+                            Thread.Sleep(600);
+                            List<string> inacc2;
+                            List<Holder> after = HandleScanner.Scan(letters, out inacc2);
+                            sb.AppendLine("Başarısız denemeden sonra diski kullananlar: " + after.Count);
+                            foreach (Holder h in after)
+                            {
+                                sb.AppendLine("  " + h.Name + " (PID " + h.Pid + ")");
+                                foreach (string f in h.Files) sb.AppendLine("      " + f);
+                            }
+                            List<int> veto = Ejector.VetoPidsSince(start);
+                            sb.AppendLine("Olay günlüğünde engelleyen PID'ler: " + (veto.Count == 0 ? "yok" : string.Join(", ", veto.Select(p => p.ToString()).ToArray())));
+                            foreach (string ev in Ejector.RecentPnpEvents(start)) sb.AppendLine("  olay: " + ev);
+                        }
+                    }
+                }
             }
             catch (Exception ex) { sb.AppendLine("HATA: " + ex); }
             try { File.WriteAllText(outFile, sb.ToString(), new UTF8Encoding(true)); } catch { }
@@ -1014,7 +1263,8 @@ namespace DiskCikar
 
             debounce = new System.Windows.Forms.Timer();
             debounce.Interval = 900;
-            debounce.Tick += delegate { debounce.Stop(); RefreshDisks(); };
+            debounce.Tick += delegate { debounce.Stop(); OfflineStore.RestoreAsync(); RefreshDisks(); };
+            OfflineStore.RestoreAsync();
 
             SystemEvents.DisplaySettingsChanged += delegate
             {
@@ -1240,7 +1490,7 @@ namespace DiskCikar
         readonly FloatBar bar;
         readonly Label lblTitle, lblStatus;
         readonly ListView list;
-        readonly Button btnCloseApps, btnRescan, btnEject, btnCancel;
+        readonly Button btnCloseApps, btnRescan, btnForce, btnEject, btnCancel;
         readonly Panel success;
         List<Holder> holders = new List<Holder>();
         int opId;
@@ -1290,11 +1540,15 @@ namespace DiskCikar
 
             btnCloseApps = MakeButton("Seçilenleri kapat", 18, 374, 150);
             btnRescan = MakeButton("Yeniden tara", 176, 374, 120);
+            btnForce = MakeButton("Zorla çıkar", 316, 374, 120);
+            btnForce.ForeColor = Color.FromArgb(170, 40, 30);
+            btnForce.Visible = false; // offered only after a normal eject fails
             btnEject = MakeButton("Diski çıkar", 444, 374, 110);
             btnCancel = MakeButton("Vazgeç", 562, 374, 100);
             btnCloseApps.Click += delegate { CloseSelected(); };
             btnRescan.Click += delegate { StartScan(false); };
-            btnEject.Click += delegate { StartEject(); };
+            btnForce.Click += delegate { ConfirmForce(); };
+            btnEject.Click += delegate { StartEject(false); };
             btnCancel.Click += delegate { Close(); };
             CancelButton = btnCancel;
 
@@ -1306,6 +1560,7 @@ namespace DiskCikar
             Controls.Add(list);
             Controls.Add(btnCloseApps);
             Controls.Add(btnRescan);
+            Controls.Add(btnForce);
             Controls.Add(btnEject);
             Controls.Add(btnCancel);
             ResumeLayout(false);
@@ -1392,6 +1647,7 @@ namespace DiskCikar
             btnCloseApps.Enabled = !w && holders.Any(h => h.CanAct);
             btnRescan.Enabled = !w;
             btnEject.Enabled = !w;
+            btnForce.Enabled = !w;
             list.Enabled = !w;
             UseWaitCursor = w;
             if (msg != null) lblStatus.Text = msg;
@@ -1458,7 +1714,7 @@ namespace DiskCikar
                 bool onlyAutoReleasing = holders.All(h => h.IsSystem || h.IsExplorer);
                 if (onlyAutoReleasing)
                 {
-                    if (autoEject) { StartEject(); return; }
+                    if (autoEject) { StartEject(false); return; }
                     lblStatus.Text = holders.Count == 0
                         ? "Diski kullanan program bulunamadı. “Diski çıkar”a basabilirsin."
                         : "Diski sadece Windows bileşenleri kullanıyor; bunlar çıkarma sırasında genelde kendiliğinden bırakır. “Diski çıkar”a basabilirsin.";
@@ -1582,21 +1838,32 @@ namespace DiskCikar
             });
         }
 
-        void StartEject()
+        void ConfirmForce()
+        {
+            string msg = holders.Any(h => !h.IsSelf && !h.IsExplorer)
+                ? "Diski kullanan programlar hâlâ açık. Zorla çıkarırsan bu programların diskte açık tuttuğu dosyalar aniden kapanır; kaydedilmemiş değişiklikler kaybolabilir.\n\nÖnbellekteki veriler önce diske yazılır.\n\nYine de zorla çıkarılsın mı?"
+                : "Windows diski kimin tuttuğunu söylemiyor. Zorla çıkarma önbellekteki verileri diske yazar, diskteki birimleri kapatır ve diski çevrimdışı yapıp çıkarır. Diski bir sonraki takışında Disk Çıkar onu otomatik olarak yeniden çevrimiçi yapar.\n\nZorla çıkarılsın mı?";
+            if (MessageBox.Show(this, msg, "Zorla çıkar", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+                StartEject(true);
+        }
+
+        void StartEject(bool force)
         {
             opId++;
-            SetWorking(true, "Disk çıkarılıyor… Önbellekteki veriler diske yazılıyor, lütfen bekle.");
+            SetWorking(true, force
+                ? "Zorla çıkarılıyor… Önbellek diske yazılıyor, birimler kapatılıyor, lütfen bekle."
+                : "Disk çıkarılıyor… Önbellekteki veriler diske yazılıyor, lütfen bekle.");
             bar.SetBusy(disk.InstanceId, true);
             DateTime start = DateTime.Now;
             List<char> letters = disk.Letters.ToList();
-            StartWatchdog(60, "Çıkarma işlemi yanıt vermedi. Biraz bekleyip tekrar dene.");
+            StartWatchdog(force ? 90 : 60, "Çıkarma işlemi yanıt vermedi. Biraz bekleyip tekrar dene.");
             string busyKey = disk.InstanceId;
             FloatBar owner = bar;
             ShellHelper.ReleaseComLeftovers();
             RunBg(() =>
             {
                 EjectResult r;
-                try { r = Ejector.Eject(disk); }
+                try { r = force ? Ejector.ForceEject(disk, null) : Ejector.Eject(disk); }
                 finally
                 {
                     // Clear the bar's "ejecting" state even if this dialog was closed meanwhile.
@@ -1636,6 +1903,7 @@ namespace DiskCikar
 
                 holders = r == null ? new List<Holder>() : r.Holders;
                 FillList();
+                btnForce.Visible = true;
                 SetWorking(false, null);
                 string why = r == null ? (err != null ? err.Message : "bilinmeyen hata") : Ejector.VetoText(r.VetoType);
                 if (r != null && (r.VetoType == 3 || r.VetoType == 4) && !string.IsNullOrEmpty(r.VetoName)) why += " (" + r.VetoName + ")";
@@ -1644,7 +1912,7 @@ namespace DiskCikar
                     hidden = " İçine bakılamayan korumalı süreçler: " + string.Join(", ", r.Inaccessible.Take(6).ToArray()) + (r.Inaccessible.Count > 6 ? "…" : "") + ".";
                 lblStatus.Text = holders.Any(h => !h.IsSelf)
                     ? "Windows diski çıkaramadı: " + why + ". Aşağıdaki programları kapatıp tekrar dene." + hidden
-                    : "Windows diski çıkaramadı: " + why + ". Diski kullanan bir program bulunamadı; birkaç saniye bekleyip “Diski çıkar”a tekrar bas." + hidden;
+                    : "Windows diski çıkaramadı: " + why + ". Diski kullanan bir program bulunamadı; bir Windows bileşeni tutuyor olabilir. “Zorla çıkar”ı deneyebilirsin." + hidden;
                 bar.RequestRefresh();
             });
         }

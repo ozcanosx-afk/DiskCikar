@@ -23,6 +23,13 @@ Windows'un "Donanımı güvenle kaldır" penceresi çoğu zaman sadece *"aygıt 
   - Programlara önce normal kapatma isteği gönderilir. Kapanmazlarsa (ör. "kaydedilsin mi?" soruyorlarsa) zorla kapatmadan önce sana sorulur.
   - Dosya Gezgini kapatılmaz, sadece o diskteki klasör pencereleri kapatılır.
   - Tek bir hizmet barındıran Windows hizmetleri durdurulabilir; kritik sistem süreçlerine dokunulmaz.
+- **Zorla çıkarma:** Windows diski kimin tuttuğunu söylemeden reddederse (*"aygıt kullanımda"* ama hiçbir program görünmüyor), çıkarma başarısız olduktan sonra **Zorla çıkar** düğmesi çıkar. Onay sorduktan sonra:
+  1. önbellekteki verileri diske yazar,
+  2. diskteki her birimi kilitler ve kapatır,
+  3. diski çevrimdışı yapar (Windows birimleri tamamen söker, çekirdekteki takılı kalmış başvurular da gider),
+  4. diski çıkarır.
+
+  Windows çevrimdışı durumunu hatırladığı için disk bir sonraki takılışta Disk Çıkar tarafından otomatik olarak yeniden çevrimiçi yapılır. Çıkarma yine başarısız olursa disk hemen çevrimiçi yapılır.
 - **Net sonuç:** İşlem bitince *"Diski artık fiziksel olarak çıkarabilirsin."* mesajı çıkar.
 - **Sağ tık menüsü:** Bir diskin düğmesini gizle, gizlenenleri geri getir, programı kapat.
 - Çoklu disk ve yüksek DPI desteği, Windows 11 yuvarlak köşeleri.
@@ -91,6 +98,8 @@ Bir disk bir türlü çıkmıyorsa, diski tutan her şeyi bir metin dosyasına y
 & "C:\Program Files\DiskCikar\DiskCikar.exe" --tani F,H "$env:USERPROFILE\Desktop\disk-tani.txt"
 ```
 
+Aynı raporu yazıp diski çıkarmayı da denemek için `--tani` yerine `--test-cikar` (normal çıkarma) ya da `--test-zorla` (zorla çıkarma) kullan; her denemenin sonucu rapora eklenir.
+
 ## İpucu: yazma önbelleği
 
 Harici diskte yüksek yazma hızı için Aygıt Yöneticisi → disk → **İlkeler** → **Daha iyi performans** seçeneğini açabilirsin. Bu ayar açıkken diski çıkarmadan önce mutlaka güvenle kaldırmak gerekir. Disk Çıkar bunun için var.
@@ -99,7 +108,7 @@ Harici diskte yüksek yazma hızı için Aygıt Yöneticisi → disk → **İlke
 
 ## English summary
 
-**Disk Çıkar** ("Disk Eject") is a small Windows utility that shows a floating eject button at the top of the screen whenever an ejectable disk (USB / Thunderbolt / external NVMe) is connected. Clicking it finds which processes hold files on that disk (via a system-wide handle scan), lets you close them (gracefully first, forced only with confirmation; Explorer folder windows and single-service Windows services are handled specially), ejects the device with `CM_Request_Device_Eject`, and tells you when it is safe to unplug. If Windows still vetoes the eject, the blocking process is read from the Kernel-PnP event log (event 225).
+**Disk Çıkar** ("Disk Eject") is a small Windows utility that shows a floating eject button at the top of the screen whenever an ejectable disk (USB / Thunderbolt / external NVMe) is connected. Clicking it finds which processes hold files on that disk (via a system-wide handle scan), lets you close them (gracefully first, forced only with confirmation; Explorer folder windows and single-service Windows services are handled specially), ejects the device with `CM_Request_Device_Eject`, and tells you when it is safe to unplug. If Windows still vetoes the eject, the blocking process is read from the Kernel-PnP event log (event 225). When the veto comes from a kernel component that no handle scan can see, a **force eject** option flushes, locks and dismounts every volume, takes the disk offline and ejects it; the disk is brought back online automatically the next time it is plugged in.
 
 Build with `build.ps1` (uses the C# compiler bundled with .NET Framework 4.x, no SDK needed), install with `kur.ps1` (copies to Program Files and registers an elevated at-logon scheduled task), uninstall with `kaldir.ps1`. The UI is in Turkish.
 
