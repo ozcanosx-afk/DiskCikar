@@ -1,0 +1,1433 @@
+// Disk Çıkar — harici diskler için ekranın üstünde duran güvenli çıkarma düğmesi.
+// .NET Framework 4.x csc ile derlenir (C# 5).
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Management;
+using System.Media;
+using System.Runtime.InteropServices;
+using System.ServiceProcess;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using System.Xml.Linq;
+using Microsoft.Win32;
+
+namespace DiskCikar
+{
+    static class Program
+    {
+        [STAThread]
+        static void Main()
+        {
+            bool created;
+            using (var mutex = new Mutex(true, "Local\\DiskCikar_TekKopya", out created))
+            {
+                if (!created) return;
+                try { Native.SetProcessDPIAware(); } catch { }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e) { Log.Write(e.Exception); };
+                AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e) { Log.Write(e.ExceptionObject as Exception); };
+                Application.Run(new FloatBar());
+            }
+        }
+    }
+
+    static class Log
+    {
+        public static string Dir
+        {
+            get
+            {
+                string d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DiskCikar");
+                Directory.CreateDirectory(d);
+                return d;
+            }
+        }
+
+        public static void Write(Exception ex)
+        {
+            try { File.AppendAllText(Path.Combine(Dir, "hata.log"), DateTime.Now.ToString("s") + " " + (ex == null ? "?" : ex.ToString()) + Environment.NewLine); }
+            catch { }
+        }
+    }
+
+    static class HiddenStore
+    {
+        static string FilePath { get { return Path.Combine(Log.Dir, "gizli-diskler.txt"); } }
+
+        public static HashSet<string> Load()
+        {
+            var s = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (File.Exists(FilePath))
+                    foreach (string l in File.ReadAllLines(FilePath))
+                        if (l.Trim().Length > 0) s.Add(l.Trim());
+            }
+            catch { }
+            return s;
+        }
+
+        public static void Save(HashSet<string> s)
+        {
+            try { File.WriteAllLines(FilePath, s.ToArray()); } catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------ Native
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct STORAGE_DEVICE_NUMBER
+    {
+        public int DeviceType;
+        public int DeviceNumber;
+        public int PartitionNumber;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SP_DEVICE_INTERFACE_DATA
+    {
+        public int cbSize;
+        public Guid InterfaceClassGuid;
+        public int Flags;
+        public IntPtr Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SP_DEVINFO_DATA
+    {
+        public int cbSize;
+        public Guid ClassGuid;
+        public int DevInst;
+        public IntPtr Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct HANDLE_ENTRY
+    {
+        public IntPtr Object;
+        public IntPtr UniqueProcessId;
+        public IntPtr HandleValue;
+        public uint GrantedAccess;
+        public ushort CreatorBackTraceIndex;
+        public ushort ObjectTypeIndex;
+        public uint HandleAttributes;
+        public uint Reserved;
+    }
+
+    static class Native
+    {
+        public static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CreateFileW")]
+        public static extern IntPtr CreateFile(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool DeviceIoControl(IntPtr h, uint code, IntPtr inBuf, int inSize, out STORAGE_DEVICE_NUMBER outBuf, int outSize, out int returned, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "QueryDosDeviceW")]
+        public static extern int QueryDosDevice(string device, StringBuilder target, int max);
+        [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool DuplicateHandle(IntPtr srcProc, IntPtr src, IntPtr dstProc, out IntPtr dst, uint access, bool inherit, uint options);
+        [DllImport("kernel32.dll")] public static extern uint GetFileType(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "GetFinalPathNameByHandleW")]
+        public static extern int GetFinalPathNameByHandle(IntPtr h, StringBuilder buf, int len, int flags);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")]
+        public static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder buf, ref int size);
+        [DllImport("ntdll.dll")] public static extern uint NtQuerySystemInformation(int cls, IntPtr buf, int len, out int returned);
+
+        [DllImport("setupapi.dll", SetLastError = true, EntryPoint = "SetupDiGetClassDevsW", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr enumerator, IntPtr hwnd, int flags);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr devInfo, ref Guid g, int index, ref SP_DEVICE_INTERFACE_DATA data);
+        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "SetupDiGetDeviceInterfaceDetailW")]
+        public static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref SP_DEVICE_INTERFACE_DATA data, IntPtr detail, int size, out int required, ref SP_DEVINFO_DATA info);
+        [DllImport("setupapi.dll")] public static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+        [DllImport("cfgmgr32.dll")] public static extern int CM_Get_Parent(out int parent, int dev, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] public static extern int CM_Get_Device_IDW(int dev, StringBuilder buf, int len, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] public static extern int CM_Locate_DevNodeW(out int dev, string id, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        public static extern int CM_Get_DevNode_Registry_PropertyW(int dev, int prop, out int type, byte[] buf, ref int len, int flags);
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        public static extern int CM_Request_Device_EjectW(int dev, out int vetoType, StringBuilder vetoName, int len, int flags);
+    }
+
+    // ------------------------------------------------------------------ Disk model
+
+    class ExtDisk
+    {
+        public int DiskNumber;
+        public string InstanceId;
+        public string FriendlyName;
+        public string EjectInstanceId;
+        public string Label;
+        public List<char> Letters = new List<char>();
+
+        public string LettersText { get { return string.Join(", ", Letters.Select(c => c + ":").ToArray()); } }
+        public string ShortName { get { return string.IsNullOrEmpty(Label) ? FriendlyName : Label; } }
+        public string DisplayName { get { return ShortName + " (" + LettersText + ")"; } }
+        public string Signature { get { return InstanceId + "|" + LettersText + "|" + Label; } }
+    }
+
+    static class DiskScanner
+    {
+        static Guid DiskInterface = new Guid("53f56307-b6bf-11d0-94f2-00a0c91efb8b");
+        const uint IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x2D1080;
+        const int CM_DRP_DEVICEDESC = 0x01, CM_DRP_FRIENDLYNAME = 0x0D, CM_DRP_CAPABILITIES = 0x10;
+        const int CM_DEVCAP_REMOVABLE = 0x4;
+
+        public static List<ExtDisk> Scan()
+        {
+            var byNum = new Dictionary<int, ExtDisk>();
+            char sys = char.ToUpperInvariant(Environment.GetFolderPath(Environment.SpecialFolder.Windows)[0]);
+            foreach (DriveInfo di in DriveInfo.GetDrives())
+            {
+                if (di.DriveType != DriveType.Fixed && di.DriveType != DriveType.Removable) continue;
+                char l = char.ToUpperInvariant(di.Name[0]);
+                int n = GetDiskNumber("\\\\.\\" + l + ":");
+                if (n < 0) continue;
+                ExtDisk d;
+                if (!byNum.TryGetValue(n, out d)) { d = new ExtDisk(); d.DiskNumber = n; byNum[n] = d; }
+                d.Letters.Add(l);
+                if (string.IsNullOrEmpty(d.Label)) { try { if (di.IsReady) d.Label = di.VolumeLabel; } catch { } }
+            }
+
+            var result = new List<ExtDisk>();
+            if (byNum.Count == 0) return result;
+            Dictionary<int, int> devs = EnumDiskDevices();
+            foreach (ExtDisk d in byNum.Values)
+            {
+                if (d.Letters.Contains(sys)) continue;
+                int devInst;
+                if (!devs.TryGetValue(d.DiskNumber, out devInst)) continue;
+                int ej = FindRemovable(devInst);
+                if (ej == 0) continue;
+                d.InstanceId = GetDeviceId(devInst);
+                d.EjectInstanceId = GetDeviceId(ej);
+                d.FriendlyName = GetStringProp(devInst, CM_DRP_FRIENDLYNAME) ?? GetStringProp(devInst, CM_DRP_DEVICEDESC) ?? ("Disk " + d.DiskNumber);
+                if (d.InstanceId == null || d.EjectInstanceId == null) continue;
+                d.Letters.Sort();
+                result.Add(d);
+            }
+            result.Sort((a, b) => a.Letters[0].CompareTo(b.Letters[0]));
+            return result;
+        }
+
+        static int GetDiskNumber(string path)
+        {
+            IntPtr h = Native.CreateFile(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            if (h == Native.INVALID_HANDLE_VALUE) return -1;
+            try
+            {
+                STORAGE_DEVICE_NUMBER sdn;
+                int ret;
+                if (!Native.DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, IntPtr.Zero, 0, out sdn, Marshal.SizeOf(typeof(STORAGE_DEVICE_NUMBER)), out ret, IntPtr.Zero)) return -1;
+                if (sdn.DeviceType != 7) return -1; // FILE_DEVICE_DISK
+                return sdn.DeviceNumber;
+            }
+            finally { Native.CloseHandle(h); }
+        }
+
+        static Dictionary<int, int> EnumDiskDevices()
+        {
+            var res = new Dictionary<int, int>();
+            Guid g = DiskInterface;
+            IntPtr set = Native.SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, 0x12); // PRESENT | DEVICEINTERFACE
+            if (set == Native.INVALID_HANDLE_VALUE) return res;
+            try
+            {
+                for (int i = 0; i < 256; i++)
+                {
+                    var ifd = new SP_DEVICE_INTERFACE_DATA();
+                    ifd.cbSize = Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA));
+                    if (!Native.SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref ifd)) break;
+                    var info = new SP_DEVINFO_DATA();
+                    info.cbSize = Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+                    int req;
+                    Native.SetupDiGetDeviceInterfaceDetail(set, ref ifd, IntPtr.Zero, 0, out req, ref info);
+                    if (req <= 0) continue;
+                    IntPtr buf = Marshal.AllocHGlobal(req);
+                    try
+                    {
+                        Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                        if (!Native.SetupDiGetDeviceInterfaceDetail(set, ref ifd, buf, req, out req, ref info)) continue;
+                        string path = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 4));
+                        int n = GetDiskNumber(path);
+                        if (n >= 0) res[n] = info.DevInst;
+                    }
+                    finally { Marshal.FreeHGlobal(buf); }
+                }
+            }
+            finally { Native.SetupDiDestroyDeviceInfoList(set); }
+            return res;
+        }
+
+        static int FindRemovable(int devInst)
+        {
+            int cur = devInst;
+            for (int i = 0; i < 16; i++)
+            {
+                int caps = GetDwordProp(cur, CM_DRP_CAPABILITIES);
+                if (caps >= 0 && (caps & CM_DEVCAP_REMOVABLE) != 0) return cur;
+                int parent;
+                if (Native.CM_Get_Parent(out parent, cur, 0) != 0) return 0;
+                cur = parent;
+            }
+            return 0;
+        }
+
+        public static string GetDeviceId(int devInst)
+        {
+            var sb = new StringBuilder(512);
+            return Native.CM_Get_Device_IDW(devInst, sb, sb.Capacity, 0) == 0 ? sb.ToString() : null;
+        }
+
+        static int GetDwordProp(int dev, int prop)
+        {
+            byte[] buf = new byte[4];
+            int len = 4, type;
+            if (Native.CM_Get_DevNode_Registry_PropertyW(dev, prop, out type, buf, ref len, 0) != 0) return -1;
+            return BitConverter.ToInt32(buf, 0);
+        }
+
+        static string GetStringProp(int dev, int prop)
+        {
+            byte[] buf = new byte[1024];
+            int len = buf.Length, type;
+            if (Native.CM_Get_DevNode_Registry_PropertyW(dev, prop, out type, buf, ref len, 0) != 0) return null;
+            string s = Encoding.Unicode.GetString(buf, 0, Math.Max(0, len)).TrimEnd('\0');
+            return s.Length == 0 ? null : s;
+        }
+    }
+
+    // ------------------------------------------------------------------ Who is using the disk
+
+    class Holder
+    {
+        public int Pid;
+        public string Name = "?";
+        public List<string> Files = new List<string>();
+        public bool IsExplorer, IsSystem, Gone;
+        public string Services, ServiceToStop, ServiceDisplay;
+
+        public bool CanAct { get { return !Gone && (!IsSystem || ServiceToStop != null); } }
+
+        public string Detail
+        {
+            get
+            {
+                string files = Files.Count == 0 ? "" : Files[0] + (Files.Count > 1 ? "   (+" + (Files.Count - 1) + " dosya daha)" : "");
+                if (IsExplorer) return "Dosya Gezgini · " + files;
+                if (IsSystem)
+                {
+                    if (ServiceToStop != null) return "Windows hizmeti: " + ServiceDisplay + " (durdurulabilir) · " + files;
+                    return "Sistem süreci" + (Services != null ? " (" + Services + ")" : "") + ", kapatılamaz · " + files;
+                }
+                return files;
+            }
+        }
+    }
+
+    class PathWorker
+    {
+        readonly object sync = new object();
+        readonly AutoResetEvent go = new AutoResetEvent(false);
+        public readonly AutoResetEvent Done = new AutoResetEvent(false);
+        IntPtr handle;
+        string result;
+        bool finished, abandoned;
+        volatile bool stop;
+
+        public PathWorker()
+        {
+            var t = new Thread(Loop);
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        public string Result { get { lock (sync) return result; } }
+
+        public void Run(IntPtr h)
+        {
+            lock (sync) { handle = h; result = null; finished = false; }
+            go.Set();
+        }
+
+        public bool TryAbandon()
+        {
+            lock (sync)
+            {
+                if (finished) return false;
+                abandoned = true;
+                return true;
+            }
+        }
+
+        public void Stop() { stop = true; go.Set(); }
+
+        void Loop()
+        {
+            while (true)
+            {
+                go.WaitOne();
+                if (stop) return;
+                IntPtr mine;
+                lock (sync) mine = handle;
+                string p = null;
+                try
+                {
+                    if (Native.GetFileType(mine) == 1) // FILE_TYPE_DISK
+                    {
+                        var sb = new StringBuilder(1024);
+                        int n = Native.GetFinalPathNameByHandle(mine, sb, sb.Capacity, 2); // VOLUME_NAME_NT
+                        if (n > 0 && n < sb.Capacity) p = sb.ToString();
+                    }
+                }
+                catch { }
+                bool quit = false;
+                lock (sync)
+                {
+                    result = p;
+                    finished = true;
+                    if (abandoned) { Native.CloseHandle(mine); quit = true; }
+                }
+                if (quit) return;
+                Done.Set();
+            }
+        }
+    }
+
+    static class HandleScanner
+    {
+        static readonly string[] Critical = {
+            "system", "smss", "csrss", "wininit", "winlogon", "services", "lsass", "lsaiso", "dwm",
+            "fontdrvhost", "registry", "memory compression", "msmpeng", "nissrv", "mssense", "securityhealthservice", "audiodg"
+        };
+
+        public static List<Holder> Scan(List<char> letters)
+        {
+            var holders = new Dictionary<int, Holder>();
+            var prefixes = new List<KeyValuePair<string, char>>();
+            foreach (char l in letters)
+            {
+                var sb = new StringBuilder(1024);
+                if (Native.QueryDosDevice(l + ":", sb, sb.Capacity) > 0) prefixes.Add(new KeyValuePair<string, char>(sb.ToString(), l));
+            }
+            int self = Process.GetCurrentProcess().Id;
+
+            // 1) Programs started from this disk.
+            foreach (Process p in Process.GetProcesses())
+            {
+                try
+                {
+                    if (p.Id == self || p.Id <= 4) continue;
+                    string img = ImagePath(p.Id);
+                    if (img != null && img.Length > 2 && img[1] == ':' && letters.Contains(char.ToUpperInvariant(img[0])))
+                        Add(holders, p.Id, img + "  (program bu diskten çalışıyor)");
+                }
+                catch { }
+                finally { p.Dispose(); }
+            }
+
+            // 2) Open file and folder handles on the disk.
+            try { ScanHandles(prefixes, holders, self); }
+            catch (Exception ex) { Log.Write(ex); }
+
+            var list = holders.Values.ToList();
+            foreach (Holder h in list) Enrich(h);
+            return list.Where(h => !h.Gone).OrderBy(h => h.IsSystem).ThenBy(h => h.Name).ToList();
+        }
+
+        public static void Add(Dictionary<int, Holder> holders, int pid, string file)
+        {
+            Holder h;
+            if (!holders.TryGetValue(pid, out h)) { h = new Holder(); h.Pid = pid; holders[pid] = h; }
+            if (file != null && h.Files.Count < 50 && !h.Files.Contains(file)) h.Files.Add(file);
+        }
+
+        static string ImagePath(int pid)
+        {
+            IntPtr h = Native.OpenProcess(0x1000, false, pid); // QUERY_LIMITED_INFORMATION
+            if (h == IntPtr.Zero) return null;
+            try
+            {
+                var sb = new StringBuilder(1024);
+                int size = sb.Capacity;
+                return Native.QueryFullProcessImageName(h, 0, sb, ref size) ? sb.ToString() : null;
+            }
+            finally { Native.CloseHandle(h); }
+        }
+
+        static IntPtr QueryHandles()
+        {
+            int len = 4 * 1024 * 1024;
+            IntPtr buf = Marshal.AllocHGlobal(len);
+            for (int tries = 0; tries < 10; tries++)
+            {
+                int ret;
+                uint st = Native.NtQuerySystemInformation(64, buf, len, out ret); // SystemExtendedHandleInformation
+                if (st == 0) return buf;
+                Marshal.FreeHGlobal(buf);
+                if (st != 0xC0000004) throw new InvalidOperationException("NtQuerySystemInformation: 0x" + st.ToString("X"));
+                len = Math.Max(len * 2, ret + 1024 * 1024);
+                buf = Marshal.AllocHGlobal(len);
+            }
+            Marshal.FreeHGlobal(buf);
+            throw new InvalidOperationException("Tanıtıcı listesi alınamadı.");
+        }
+
+        static void ScanHandles(List<KeyValuePair<string, char>> prefixes, Dictionary<int, Holder> holders, int self)
+        {
+            if (prefixes.Count == 0) return;
+            using (var fs = new FileStream(Application.ExecutablePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                IntPtr mine = fs.SafeFileHandle.DangerousGetHandle();
+                IntPtr buf = QueryHandles();
+                var procs = new Dictionary<long, IntPtr>();
+                var worker = new PathWorker();
+                try
+                {
+                    long count = Marshal.ReadIntPtr(buf).ToInt64();
+                    int esz = Marshal.SizeOf(typeof(HANDLE_ENTRY));
+                    long baseAddr = buf.ToInt64() + 2 * IntPtr.Size;
+
+                    int fileType = -1;
+                    for (long i = 0; i < count; i++)
+                    {
+                        var e = (HANDLE_ENTRY)Marshal.PtrToStructure(new IntPtr(baseAddr + i * esz), typeof(HANDLE_ENTRY));
+                        if (e.UniqueProcessId.ToInt64() == self && e.HandleValue == mine) { fileType = e.ObjectTypeIndex; break; }
+                    }
+                    if (fileType < 0) return;
+
+                    IntPtr me = Native.GetCurrentProcess();
+                    for (long i = 0; i < count; i++)
+                    {
+                        var e = (HANDLE_ENTRY)Marshal.PtrToStructure(new IntPtr(baseAddr + i * esz), typeof(HANDLE_ENTRY));
+                        if (e.ObjectTypeIndex != fileType) continue;
+                        long pid = e.UniqueProcessId.ToInt64();
+                        if (pid <= 4 || pid == self) continue;
+
+                        IntPtr ph;
+                        if (!procs.TryGetValue(pid, out ph))
+                        {
+                            ph = Native.OpenProcess(0x40, false, (int)pid); // PROCESS_DUP_HANDLE
+                            procs[pid] = ph;
+                        }
+                        if (ph == IntPtr.Zero) continue;
+
+                        IntPtr dup;
+                        if (!Native.DuplicateHandle(ph, e.HandleValue, me, out dup, 0, false, 2)) continue; // SAME_ACCESS
+
+                        worker.Run(dup);
+                        if (!worker.Done.WaitOne(300))
+                        {
+                            if (worker.TryAbandon()) { worker = new PathWorker(); continue; } // worker owns dup now
+                            worker.Done.WaitOne();
+                        }
+                        string path = worker.Result;
+                        Native.CloseHandle(dup);
+                        if (path == null) continue;
+
+                        foreach (var pre in prefixes)
+                        {
+                            if (path.Equals(pre.Key, StringComparison.OrdinalIgnoreCase) ||
+                                path.StartsWith(pre.Key + "\\", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string rest = path.Substring(pre.Key.Length);
+                                Add(holders, (int)pid, pre.Value + ":" + (rest.Length == 0 ? "\\" : rest));
+                                break;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    worker.Stop();
+                    foreach (IntPtr ph in procs.Values) if (ph != IntPtr.Zero) Native.CloseHandle(ph);
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+        }
+
+        public static void Enrich(Holder h)
+        {
+            int session = -1;
+            try
+            {
+                using (Process p = Process.GetProcessById(h.Pid)) { h.Name = p.ProcessName; session = p.SessionId; }
+            }
+            catch { h.Name = "PID " + h.Pid; h.Gone = true; return; }
+
+            string lower = h.Name.ToLowerInvariant();
+            bool critical = Critical.Contains(lower);
+            h.IsExplorer = lower == "explorer" && session > 0;
+            if (session == 0 || critical)
+            {
+                h.IsSystem = true;
+                List<SvcInfo> svcs = ServicesForPid(h.Pid);
+                if (svcs.Count > 0) h.Services = string.Join(", ", svcs.Select(s => s.DisplayName).ToArray());
+                if (!critical && svcs.Count == 1 && svcs[0].AcceptStop)
+                {
+                    h.ServiceToStop = svcs[0].Name;
+                    h.ServiceDisplay = svcs[0].DisplayName;
+                }
+            }
+        }
+
+        public class SvcInfo { public string Name, DisplayName; public bool AcceptStop; public int Pid; }
+
+        public static List<SvcInfo> ServicesForPid(int pid)
+        {
+            return QueryServices("SELECT Name, DisplayName, AcceptStop, ProcessId FROM Win32_Service WHERE ProcessId = " + pid);
+        }
+
+        public static List<SvcInfo> ServiceByName(string name)
+        {
+            return QueryServices("SELECT Name, DisplayName, AcceptStop, ProcessId FROM Win32_Service WHERE Name = '" + name.Replace("'", "") + "'");
+        }
+
+        static List<SvcInfo> QueryServices(string wql)
+        {
+            var l = new List<SvcInfo>();
+            try
+            {
+                using (var s = new ManagementObjectSearcher(wql))
+                using (ManagementObjectCollection col = s.Get())
+                {
+                    foreach (ManagementObject o in col)
+                    {
+                        using (o)
+                        {
+                            var si = new SvcInfo();
+                            si.Name = (string)o["Name"];
+                            si.DisplayName = (string)o["DisplayName"];
+                            si.AcceptStop = o["AcceptStop"] is bool && (bool)o["AcceptStop"];
+                            si.Pid = o["ProcessId"] == null ? 0 : Convert.ToInt32(o["ProcessId"]);
+                            l.Add(si);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return l;
+        }
+    }
+
+    // ------------------------------------------------------------------ Eject
+
+    class EjectResult
+    {
+        public bool Success;
+        public int VetoType;
+        public string VetoName;
+        public List<Holder> Holders = new List<Holder>();
+    }
+
+    static class Ejector
+    {
+        public static EjectResult Eject(ExtDisk d)
+        {
+            var res = new EjectResult();
+            Interlocked.Increment(ref FloatBar.PauseCount);
+            try
+            {
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    int dev;
+                    if (Native.CM_Locate_DevNodeW(out dev, d.EjectInstanceId, 0) != 0) { res.Success = true; return res; } // already gone
+                    int veto;
+                    var name = new StringBuilder(520);
+                    int cr = Native.CM_Request_Device_EjectW(dev, out veto, name, name.Capacity, 0);
+                    if ((cr == 0 && veto == 0) || veto == 13) { res.Success = true; return res; } // 13 = already removed
+                    res.VetoType = veto;
+                    res.VetoName = name.ToString();
+                    Thread.Sleep(1200);
+                }
+                return res;
+            }
+            finally { Interlocked.Decrement(ref FloatBar.PauseCount); }
+        }
+
+        public static string VetoText(int t)
+        {
+            switch (t)
+            {
+                case 3: return "bir uygulama engelledi";
+                case 4: return "bir Windows hizmeti engelledi";
+                case 5: return "diskte hâlâ açık dosyalar var";
+                case 6: return "başka bir aygıt engelledi";
+                case 7: return "bir sürücü engelledi";
+                case 12: return "yetki yetersiz";
+                case 0: return "sebep bildirilmedi";
+                default: return "engel kodu " + t;
+            }
+        }
+
+        // Kernel-PnP event 225: "the application ... with process id N stopped the removal".
+        public static List<int> VetoPidsSince(DateTime since)
+        {
+            var pids = new List<int>();
+            try
+            {
+                long ms = (long)(DateTime.Now - since).TotalMilliseconds + 5000;
+                string q = "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP'] and (EventID=225) and TimeCreated[timediff(@SystemTime) <= " + ms + "]]]";
+                using (var reader = new EventLogReader(new EventLogQuery("System", PathType.LogName, q)))
+                {
+                    EventRecord rec;
+                    while ((rec = reader.ReadEvent()) != null)
+                    {
+                        using (rec)
+                        {
+                            XDocument x = XDocument.Parse(rec.ToXml());
+                            foreach (XElement data in x.Descendants().Where(el => el.Name.LocalName == "Data"))
+                            {
+                                var nameAttr = data.Attribute("Name");
+                                string n = nameAttr == null ? "" : nameAttr.Value;
+                                int pid;
+                                if (n.IndexOf("Process", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                                    n.IndexOf("Length", StringComparison.OrdinalIgnoreCase) < 0 &&
+                                    int.TryParse(data.Value.Trim(), out pid) && pid > 4 && !pids.Contains(pid))
+                                    pids.Add(pid);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { Log.Write(ex); }
+            return pids;
+        }
+    }
+
+    static class ShellHelper
+    {
+        // Closes File Explorer windows that show a folder on the given drives. Must run on an STA thread.
+        public static int CloseExplorerWindows(List<char> letters)
+        {
+            int closed = 0;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Shell.Application");
+                dynamic shell = Activator.CreateInstance(t);
+                dynamic windows = shell.Windows();
+                int count = windows.Count;
+                var toClose = new List<object>();
+                for (int i = 0; i < count; i++)
+                {
+                    try
+                    {
+                        dynamic w = windows.Item(i);
+                        if (w == null) continue;
+                        string path = null;
+                        try { path = (string)w.Document.Folder.Self.Path; } catch { }
+                        if (path != null && path.Length >= 2 && path[1] == ':' && letters.Contains(char.ToUpperInvariant(path[0])))
+                            toClose.Add(w);
+                    }
+                    catch { }
+                }
+                foreach (dynamic w in toClose)
+                {
+                    try { w.Quit(); closed++; } catch { }
+                }
+            }
+            catch (Exception ex) { Log.Write(ex); }
+            return closed;
+        }
+    }
+
+    // ------------------------------------------------------------------ Floating bar
+
+    class FloatBar : Form
+    {
+        public static int PauseCount;
+
+        List<ExtDisk> disks = new List<ExtDisk>();
+        readonly List<Rectangle> rects = new List<Rectangle>();
+        readonly HashSet<string> busy = new HashSet<string>();
+        readonly HashSet<string> hidden;
+        readonly Dictionary<string, EjectForm> forms = new Dictionary<string, EjectForm>();
+        int hover = -1, menuIndex = -1;
+        bool allowShow;
+        readonly float sc = 1f;
+        readonly System.Windows.Forms.Timer poll, debounce;
+        readonly ToolTip tip;
+        readonly ContextMenuStrip menu;
+        readonly ToolStripMenuItem miHide;
+
+        static readonly Color cBg = Color.FromArgb(28, 33, 45);
+        static readonly Color cHover = Color.FromArgb(50, 59, 80);
+        static readonly Color cAccent = Color.FromArgb(94, 172, 255);
+        static readonly Color cText = Color.FromArgb(240, 243, 248);
+        static readonly Color cDivider = Color.FromArgb(62, 70, 92);
+        static readonly Color cBusy = Color.FromArgb(255, 196, 86);
+
+        public FloatBar()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            BackColor = cBg;
+            DoubleBuffered = true;
+            Text = "Disk Çıkar";
+            Font = new Font("Segoe UI Semibold", 10F);
+            using (Graphics g = CreateGraphics()) sc = g.DpiX / 96F;
+            hidden = HiddenStore.Load();
+
+            tip = new ToolTip();
+            tip.InitialDelay = 400;
+
+            menu = new ContextMenuStrip();
+            miHide = new ToolStripMenuItem("Bu diskin düğmesini gizle", null, delegate { HideCurrent(); });
+            menu.Items.Add(miHide);
+            menu.Items.Add(new ToolStripMenuItem("Gizlenen diskleri tekrar göster", null, delegate { hidden.Clear(); HiddenStore.Save(hidden); RefreshDisks(); }));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("Disk Çıkar'ı kapat (oturum açınca yeniden başlar)", null, delegate { Application.Exit(); }));
+
+            poll = new System.Windows.Forms.Timer();
+            poll.Interval = 400;
+            poll.Tick += delegate { poll.Interval = 3000; RefreshDisks(); };
+            poll.Start();
+
+            debounce = new System.Windows.Forms.Timer();
+            debounce.Interval = 900;
+            debounce.Tick += delegate { debounce.Stop(); RefreshDisks(); };
+
+            SystemEvents.DisplaySettingsChanged += delegate
+            {
+                try { if (IsHandleCreated) BeginInvoke(new Action(Relayout)); } catch { }
+            };
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x80 | 0x8; // TOOLWINDOW | TOPMOST
+                return cp;
+            }
+        }
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (!allowShow)
+            {
+                value = false;
+                if (!IsHandleCreated) CreateHandle();
+            }
+            base.SetVisibleCore(value);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int round = 2; // DWMWCP_ROUND
+                Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);
+                int border = cDivider.R | (cDivider.G << 8) | (cDivider.B << 16);
+                Native.DwmSetWindowAttribute(Handle, 34, ref border, 4);
+            }
+            catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0219 && debounce != null) { debounce.Stop(); debounce.Start(); } // WM_DEVICECHANGE
+            base.WndProc(ref m);
+        }
+
+        public void RequestRefresh()
+        {
+            debounce.Stop();
+            debounce.Start();
+        }
+
+        public void SetBusy(string key, bool on)
+        {
+            if (on) busy.Add(key); else busy.Remove(key);
+            Relayout();
+        }
+
+        void RefreshDisks()
+        {
+            if (Thread.VolatileRead(ref PauseCount) > 0) return;
+            List<ExtDisk> found;
+            try { found = DiskScanner.Scan(); }
+            catch (Exception ex) { Log.Write(ex); return; }
+            found = found.Where(d => !hidden.Contains(d.InstanceId)).ToList();
+
+            string newSig = string.Join("||", found.Select(d => d.Signature).ToArray());
+            string oldSig = string.Join("||", disks.Select(d => d.Signature).ToArray());
+            disks = found;
+            if (newSig != oldSig) { hover = -1; Relayout(); }
+
+            if (disks.Count > 0)
+            {
+                if (!Visible) { allowShow = true; Show(); }
+                Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); // TOPMOST, NOSIZE|NOMOVE|NOACTIVATE
+            }
+            else if (Visible) Hide();
+        }
+
+        int S(float v) { return (int)Math.Round(v * sc); }
+
+        string ItemText(ExtDisk d)
+        {
+            return busy.Contains(d.InstanceId) ? d.ShortName + "  ·  çıkarılıyor…" : d.ShortName + "  (" + d.LettersText + ")";
+        }
+
+        const TextFormatFlags TextFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+
+        void Relayout()
+        {
+            rects.Clear();
+            int h = S(38), pad = S(4), x = pad;
+            foreach (ExtDisk d in disks)
+            {
+                int tw = TextRenderer.MeasureText(ItemText(d), Font, Size.Empty, TextFlags).Width;
+                int w = S(12) + S(14) + S(9) + tw + S(12);
+                rects.Add(new Rectangle(x, S(4), w, h - S(8)));
+                x += w + S(3);
+            }
+            int width = Math.Max(S(60), x - S(3) + pad);
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Bounds = new Rectangle(wa.Left + (wa.Width - width) / 2, wa.Top + S(8), width, h);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(cBg);
+            for (int i = 0; i < disks.Count && i < rects.Count; i++)
+            {
+                Rectangle r = rects[i];
+                ExtDisk d = disks[i];
+                bool b = busy.Contains(d.InstanceId);
+                if (i == hover && !b)
+                    using (var br = new SolidBrush(cHover))
+                    using (GraphicsPath p = RoundRect(r, S(8)))
+                        g.FillPath(br, p);
+                if (i > 0)
+                    using (var pen = new Pen(cDivider))
+                        g.DrawLine(pen, r.Left - S(2), r.Top + S(6), r.Left - S(2), r.Bottom - S(6));
+                DrawEject(g, new RectangleF(r.Left + S(12), r.Top + (r.Height - S(14)) / 2f, S(14), S(14)), b ? cBusy : cAccent);
+                int tx = r.Left + S(12) + S(14) + S(9);
+                TextRenderer.DrawText(g, ItemText(d), Font, new Rectangle(tx, r.Top, r.Right - tx, r.Height), cText, cBg, TextFlags);
+            }
+        }
+
+        static void DrawEject(Graphics g, RectangleF r, Color c)
+        {
+            using (var br = new SolidBrush(c))
+            {
+                g.FillPolygon(br, new[] {
+                    new PointF(r.Left + r.Width / 2f, r.Top),
+                    new PointF(r.Right, r.Top + r.Height * 0.62f),
+                    new PointF(r.Left, r.Top + r.Height * 0.62f) });
+                g.FillRectangle(br, r.Left, r.Top + r.Height * 0.78f, r.Width, r.Height * 0.2f);
+            }
+        }
+
+        public static GraphicsPath RoundRect(Rectangle r, int radius)
+        {
+            int d = radius * 2;
+            var p = new GraphicsPath();
+            p.AddArc(r.Left, r.Top, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        int HitTest(Point pt)
+        {
+            for (int i = 0; i < rects.Count && i < disks.Count; i++) if (rects[i].Contains(pt)) return i;
+            return -1;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int h = HitTest(e.Location);
+            Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
+            if (h == hover) return;
+            hover = h;
+            Invalidate();
+            if (h >= 0) tip.SetToolTip(this, disks[h].FriendlyName + "\nGüvenle çıkarmak için tıkla · seçenekler için sağ tıkla");
+            else tip.SetToolTip(this, null);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            hover = -1;
+            Invalidate();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            int h = HitTest(e.Location);
+            if (h < 0) return;
+            if (e.Button == MouseButtons.Left)
+            {
+                if (!busy.Contains(disks[h].InstanceId)) OpenEject(disks[h]);
+            }
+            else if (e.Button == MouseButtons.Right)
+            {
+                menuIndex = h;
+                miHide.Text = "“" + disks[h].ShortName + "” düğmesini gizle";
+                menu.Show(this, e.Location);
+            }
+        }
+
+        void HideCurrent()
+        {
+            if (menuIndex < 0 || menuIndex >= disks.Count) return;
+            hidden.Add(disks[menuIndex].InstanceId);
+            HiddenStore.Save(hidden);
+            RefreshDisks();
+        }
+
+        void OpenEject(ExtDisk d)
+        {
+            EjectForm f;
+            if (forms.TryGetValue(d.InstanceId, out f) && !f.IsDisposed) { f.Activate(); return; }
+            f = new EjectForm(d, this);
+            forms[d.InstanceId] = f;
+            string key = d.InstanceId;
+            f.FormClosed += delegate { forms.Remove(key); };
+            f.Show();
+            f.Activate();
+        }
+    }
+
+    // ------------------------------------------------------------------ Eject dialog
+
+    class EjectForm : Form
+    {
+        readonly ExtDisk disk;
+        readonly FloatBar bar;
+        readonly Label lblTitle, lblStatus;
+        readonly ListView list;
+        readonly Button btnCloseApps, btnRescan, btnEject, btnCancel;
+        readonly Panel success;
+        List<Holder> holders = new List<Holder>();
+        int opId;
+        bool working;
+        System.Windows.Forms.Timer watchdog, autoClose;
+
+        public EjectForm(ExtDisk d, FloatBar b)
+        {
+            disk = d;
+            bar = b;
+            SuspendLayout();
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Font = new Font("Segoe UI", 9.75F);
+            Text = "Disk Çıkar · " + disk.DisplayName;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowIcon = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
+            BackColor = Color.White;
+            ClientSize = new Size(680, 430);
+
+            lblTitle = new Label();
+            lblTitle.AutoSize = true;
+            lblTitle.Location = new Point(18, 16);
+            lblTitle.Font = new Font("Segoe UI Semibold", 13F);
+            lblTitle.Text = disk.DisplayName + " çıkarılıyor";
+
+            lblStatus = new Label();
+            lblStatus.Location = new Point(20, 52);
+            lblStatus.Size = new Size(640, 46);
+            lblStatus.ForeColor = Color.FromArgb(70, 70, 70);
+
+            list = new ListView();
+            list.Location = new Point(18, 102);
+            list.Size = new Size(644, 256);
+            list.View = View.Details;
+            list.CheckBoxes = true;
+            list.FullRowSelect = true;
+            list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            list.Columns.Add("Program", 150);
+            list.Columns.Add("PID", 60);
+            list.Columns.Add("Diskte kullandığı / durum", 410);
+            list.ItemCheck += List_ItemCheck;
+
+            btnCloseApps = MakeButton("Seçilenleri kapat", 18, 374, 150);
+            btnRescan = MakeButton("Yeniden tara", 176, 374, 120);
+            btnEject = MakeButton("Diski çıkar", 444, 374, 110);
+            btnCancel = MakeButton("Vazgeç", 562, 374, 100);
+            btnCloseApps.Click += delegate { CloseSelected(); };
+            btnRescan.Click += delegate { StartScan(false); };
+            btnEject.Click += delegate { StartEject(); };
+            btnCancel.Click += delegate { Close(); };
+            CancelButton = btnCancel;
+
+            success = BuildSuccessPanel();
+
+            Controls.Add(success);
+            Controls.Add(lblTitle);
+            Controls.Add(lblStatus);
+            Controls.Add(list);
+            Controls.Add(btnCloseApps);
+            Controls.Add(btnRescan);
+            Controls.Add(btnEject);
+            Controls.Add(btnCancel);
+            ResumeLayout(false);
+            PerformLayout();
+        }
+
+        Button MakeButton(string text, int x, int y, int w)
+        {
+            var btn = new Button();
+            btn.Text = text;
+            btn.Location = new Point(x, y);
+            btn.Size = new Size(w, 34);
+            btn.UseVisualStyleBackColor = true;
+            return btn;
+        }
+
+        Panel BuildSuccessPanel()
+        {
+            var p = new Panel();
+            p.Dock = DockStyle.Fill;
+            p.BackColor = Color.White;
+            p.Visible = false;
+            p.Paint += delegate(object s, PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                float k = g.DpiX / 96f;
+                float size = 84 * k;
+                var circle = new RectangleF((p.ClientSize.Width - size) / 2f, 40 * k, size, size);
+                using (var br = new SolidBrush(Color.FromArgb(34, 160, 90))) g.FillEllipse(br, circle);
+                using (var pen = new Pen(Color.White, 8 * k))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    pen.LineJoin = LineJoin.Round;
+                    g.DrawLines(pen, new[] {
+                        new PointF(circle.Left + size * 0.27f, circle.Top + size * 0.52f),
+                        new PointF(circle.Left + size * 0.44f, circle.Top + size * 0.68f),
+                        new PointF(circle.Left + size * 0.74f, circle.Top + size * 0.36f) });
+                }
+            };
+
+            var big = new Label();
+            big.Text = "Diski artık fiziksel olarak çıkarabilirsin.";
+            big.Font = new Font("Segoe UI Semibold", 16F);
+            big.ForeColor = Color.FromArgb(20, 110, 60);
+            big.TextAlign = ContentAlignment.MiddleCenter;
+            big.Location = new Point(0, 150);
+            big.Size = new Size(680, 44);
+
+            var small = new Label();
+            small.Text = disk.DisplayName + " güvenle çıkarıldı. Önbellekteki tüm veriler diske yazıldı.";
+            small.ForeColor = Color.FromArgb(80, 80, 80);
+            small.TextAlign = ContentAlignment.MiddleCenter;
+            small.Location = new Point(0, 198);
+            small.Size = new Size(680, 26);
+
+            var ok = MakeButton("Tamam", 290, 260, 100);
+            ok.Click += delegate { Close(); };
+
+            p.Controls.Add(big);
+            p.Controls.Add(small);
+            p.Controls.Add(ok);
+            return p;
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            StartScan(true);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            opId++; // ignore late results
+            if (watchdog != null) watchdog.Stop();
+            if (autoClose != null) autoClose.Stop();
+            base.OnFormClosing(e);
+        }
+
+        void SetWorking(bool w, string msg)
+        {
+            working = w;
+            btnCloseApps.Enabled = !w && holders.Any(h => h.CanAct);
+            btnRescan.Enabled = !w;
+            btnEject.Enabled = !w;
+            list.Enabled = !w;
+            UseWaitCursor = w;
+            if (msg != null) lblStatus.Text = msg;
+        }
+
+        void RunBg<T>(Func<T> work, Action<T, Exception> done)
+        {
+            int my = opId;
+            var t = new Thread(() =>
+            {
+                T r = default(T);
+                Exception ex = null;
+                try { r = work(); }
+                catch (Exception e2) { ex = e2; Log.Write(e2); }
+                try
+                {
+                    if (!IsDisposed)
+                        BeginInvoke(new Action(() => { if (my == opId && !IsDisposed) done(r, ex); }));
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        void StartWatchdog(int seconds, string message)
+        {
+            if (watchdog != null) watchdog.Stop();
+            int my = opId;
+            var dog = new System.Windows.Forms.Timer();
+            watchdog = dog;
+            dog.Interval = seconds * 1000;
+            dog.Tick += delegate
+            {
+                dog.Stop();
+                dog.Dispose();
+                if (my == opId && working)
+                {
+                    opId++;
+                    SetWorking(false, message);
+                }
+            };
+            dog.Start();
+        }
+
+        void StartScan(bool autoEject)
+        {
+            opId++;
+            SetWorking(true, "Diski kullanan programlar aranıyor…");
+            List<char> letters = disk.Letters.ToList();
+            StartWatchdog(25, "Tarama çok uzun sürdü. Yine de “Diski çıkar”ı deneyebilirsin.");
+            RunBg(() => HandleScanner.Scan(letters), (res, err) =>
+            {
+                holders = res ?? new List<Holder>();
+                FillList();
+                SetWorking(false, null);
+                if (err != null)
+                {
+                    lblStatus.Text = "Tarama yapılamadı (" + err.Message + "). Yine de “Diski çıkar”ı deneyebilirsin.";
+                    return;
+                }
+                if (holders.Count == 0)
+                {
+                    if (autoEject) { StartEject(); return; }
+                    lblStatus.Text = "Diski kullanan program bulunamadı. “Diski çıkar”a basabilirsin.";
+                }
+                else
+                {
+                    lblStatus.Text = "Aşağıdaki programlar diski kullanıyor. Kaydetmen gereken bir şey varsa önce kaydet; sonra seçili olanları “Seçilenleri kapat” ile kapat.";
+                }
+            });
+        }
+
+        void FillList()
+        {
+            list.BeginUpdate();
+            list.Items.Clear();
+            foreach (Holder h in holders)
+            {
+                var it = new ListViewItem(h.Name + (h.Name.StartsWith("PID ") ? "" : ".exe"));
+                it.SubItems.Add(h.Pid.ToString());
+                it.SubItems.Add(h.Detail);
+                it.Tag = h;
+                it.Checked = h.CanAct;
+                if (!h.CanAct) it.ForeColor = Color.Gray;
+                it.ToolTipText = string.Join("\n", h.Files.Take(15).ToArray());
+                list.Items.Add(it);
+            }
+            list.ShowItemToolTips = true;
+            list.EndUpdate();
+        }
+
+        void List_ItemCheck(object sender, ItemCheckEventArgs e)
+        {
+            var h = list.Items[e.Index].Tag as Holder;
+            if (h != null && !h.CanAct && e.NewValue == CheckState.Checked) e.NewValue = CheckState.Unchecked;
+        }
+
+        void CloseSelected()
+        {
+            var selected = list.Items.Cast<ListViewItem>().Where(i => i.Checked).Select(i => (Holder)i.Tag).Where(h => h.CanAct).ToList();
+            if (selected.Count == 0) { lblStatus.Text = "Kapatılacak program seçilmedi."; return; }
+
+            List<char> letters = disk.Letters.ToList();
+            if (selected.Any(h => h.IsExplorer)) ShellHelper.CloseExplorerWindows(letters);
+            var others = selected.Where(h => !h.IsExplorer).ToList();
+
+            opId++;
+            SetWorking(true, "Programlar kapatılıyor…");
+            StartWatchdog(40, "Kapatma işlemi uzun sürdü. “Yeniden tara” ile durumu kontrol et.");
+            RunBg(() =>
+            {
+                var stuck = new List<Holder>();
+                foreach (Holder h in others)
+                {
+                    if (h.ServiceToStop != null)
+                    {
+                        try
+                        {
+                            using (var sc = new ServiceController(h.ServiceToStop))
+                            {
+                                if (sc.Status != ServiceControllerStatus.Stopped)
+                                {
+                                    sc.Stop();
+                                    sc.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
+                                }
+                            }
+                        }
+                        catch (Exception ex) { Log.Write(ex); stuck.Add(h); }
+                        continue;
+                    }
+                    try
+                    {
+                        using (Process p = Process.GetProcessById(h.Pid))
+                        {
+                            bool sent = p.CloseMainWindow();
+                            if (!sent || !p.WaitForExit(6000)) stuck.Add(h);
+                        }
+                    }
+                    catch (ArgumentException) { } // already exited
+                    catch (Exception ex) { Log.Write(ex); stuck.Add(h); }
+                }
+                return stuck;
+            }, (stuck, err) =>
+            {
+                SetWorking(false, null);
+                var killable = (stuck ?? new List<Holder>()).Where(h => h.ServiceToStop == null).ToList();
+                if (killable.Count > 0)
+                {
+                    string names = string.Join(", ", killable.Select(h => h.Name + ".exe").Distinct().ToArray());
+                    DialogResult r = MessageBox.Show(this,
+                        names + " kendiliğinden kapanmadı. Kaydedilmemiş değişiklikleri soruyor olabilir.\n\n" +
+                        "Zorla kapatılsın mı? Kaydedilmemiş veriler kaybolur.\n\n" +
+                        "“Hayır” dersen programa geçip kendin kaydedip kapatabilirsin.",
+                        "Disk Çıkar", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                    if (r == DialogResult.Yes)
+                    {
+                        foreach (Holder h in killable)
+                        {
+                            try { using (Process p = Process.GetProcessById(h.Pid)) { p.Kill(); p.WaitForExit(3000); } }
+                            catch (Exception ex) { Log.Write(ex); }
+                        }
+                    }
+                    else
+                    {
+                        StartScan(false);
+                        return;
+                    }
+                }
+                StartScan(true);
+            });
+        }
+
+        void StartEject()
+        {
+            opId++;
+            SetWorking(true, "Disk çıkarılıyor… Önbellekteki veriler diske yazılıyor, lütfen bekle.");
+            bar.SetBusy(disk.InstanceId, true);
+            DateTime start = DateTime.Now;
+            List<char> letters = disk.Letters.ToList();
+            StartWatchdog(60, "Çıkarma işlemi yanıt vermedi. Biraz bekleyip tekrar dene.");
+            string busyKey = disk.InstanceId;
+            FloatBar owner = bar;
+            RunBg(() =>
+            {
+                EjectResult r;
+                try { r = Ejector.Eject(disk); }
+                finally
+                {
+                    // Clear the bar's "ejecting" state even if this dialog was closed meanwhile.
+                    try { owner.BeginInvoke(new Action(() => owner.SetBusy(busyKey, false))); } catch { }
+                }
+                if (r.Success) return r;
+
+                Thread.Sleep(600);
+                var map = new Dictionary<int, Holder>();
+                foreach (Holder h in HandleScanner.Scan(letters)) map[h.Pid] = h;
+                foreach (int pid in Ejector.VetoPidsSince(start))
+                    if (!map.ContainsKey(pid))
+                    {
+                        var h = new Holder();
+                        h.Pid = pid;
+                        h.Files.Add("Windows, diski çıkarmayı bu programın engellediğini bildirdi");
+                        HandleScanner.Enrich(h);
+                        if (!h.Gone) map[pid] = h;
+                    }
+                if (r.VetoType == 4 && !string.IsNullOrEmpty(r.VetoName))
+                    foreach (HandleScanner.SvcInfo s in HandleScanner.ServiceByName(r.VetoName))
+                        if (s.Pid > 0 && !map.ContainsKey(s.Pid))
+                        {
+                            var h = new Holder();
+                            h.Pid = s.Pid;
+                            h.Files.Add("Windows bu hizmetin çıkarmayı engellediğini bildirdi");
+                            HandleScanner.Enrich(h);
+                            if (!h.Gone) map[s.Pid] = h;
+                        }
+                r.Holders = map.Values.OrderBy(h => h.IsSystem).ThenBy(h => h.Name).ToList();
+                return r;
+            }, (r, err) =>
+            {
+                if (err == null && r != null && r.Success) { ShowSuccess(); return; }
+
+                holders = r == null ? new List<Holder>() : r.Holders;
+                FillList();
+                SetWorking(false, null);
+                string why = r == null ? (err != null ? err.Message : "bilinmeyen hata") : Ejector.VetoText(r.VetoType);
+                if (r != null && (r.VetoType == 3 || r.VetoType == 4) && !string.IsNullOrEmpty(r.VetoName)) why += " (" + r.VetoName + ")";
+                lblStatus.Text = holders.Count > 0
+                    ? "Windows diski çıkaramadı: " + why + ". Aşağıdaki programları kapatıp tekrar dene."
+                    : "Windows diski çıkaramadı: " + why + ". Diski kullanan bir program bulunamadı; birkaç saniye bekleyip “Diski çıkar”a tekrar bas.";
+                bar.RequestRefresh();
+            });
+        }
+
+        void ShowSuccess()
+        {
+            if (watchdog != null) watchdog.Stop();
+            UseWaitCursor = false;
+            Text = "Disk Çıkar · tamamlandı";
+            success.Visible = true;
+            success.BringToFront();
+            try { SystemSounds.Asterisk.Play(); } catch { }
+            bar.RequestRefresh();
+            autoClose = new System.Windows.Forms.Timer();
+            autoClose.Interval = 15000;
+            autoClose.Tick += delegate { autoClose.Stop(); Close(); };
+            autoClose.Start();
+        }
+    }
+}
