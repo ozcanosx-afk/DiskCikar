@@ -98,6 +98,33 @@ namespace DiskCikar
         }
     }
 
+    // Where the user dragged the bar: its top-center point in screen pixels.
+    static class PositionStore
+    {
+        static string FilePath { get { return Path.Combine(Log.Dir, "konum.txt"); } }
+
+        public static Point? Load()
+        {
+            try
+            {
+                if (!File.Exists(FilePath)) return null;
+                string[] p = File.ReadAllText(FilePath).Trim().Split(',');
+                return new Point(int.Parse(p[0]), int.Parse(p[1]));
+            }
+            catch { return null; }
+        }
+
+        public static void Save(Point? p)
+        {
+            try
+            {
+                if (p == null) File.Delete(FilePath);
+                else File.WriteAllText(FilePath, p.Value.X + "," + p.Value.Y);
+            }
+            catch { }
+        }
+    }
+
     // Disks that force eject took offline. Windows remembers the offline state, so the next time
     // such a disk is plugged in it would show up without drive letters. We bring it back online then.
     static class OfflineStore
@@ -1221,7 +1248,7 @@ namespace DiskCikar
         int hover = -1, menuIndex = -1;
         bool allowShow;
         readonly float sc = 1f;
-        readonly System.Windows.Forms.Timer poll, debounce;
+        readonly System.Windows.Forms.Timer poll, debounce, topmostTimer;
         readonly ToolTip tip;
         readonly ContextMenuStrip menu;
         readonly ToolStripMenuItem miHide;
@@ -1253,6 +1280,7 @@ namespace DiskCikar
             miHide = new ToolStripMenuItem("Bu diskin düğmesini gizle", null, delegate { HideCurrent(); });
             menu.Items.Add(miHide);
             menu.Items.Add(new ToolStripMenuItem("Gizlenen diskleri tekrar göster", null, delegate { hidden.Clear(); HiddenStore.Save(hidden); RefreshDisks(); }));
+            menu.Items.Add(new ToolStripMenuItem("Düğmeyi ekranın üst ortasına geri al", null, delegate { ResetPosition(); }));
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(new ToolStripMenuItem("Disk Çıkar'ı kapat (oturum açınca yeniden başlar)", null, delegate { Application.Exit(); }));
 
@@ -1265,6 +1293,16 @@ namespace DiskCikar
             debounce.Interval = 900;
             debounce.Tick += delegate { debounce.Stop(); OfflineStore.RestoreAsync(); RefreshDisks(); };
             OfflineStore.RestoreAsync();
+
+            // On the taskbar, clicking the taskbar raises it above us; put the bar back on top right away.
+            topmostTimer = new System.Windows.Forms.Timer();
+            topmostTimer.Interval = 250;
+            topmostTimer.Tick += delegate
+            {
+                if (Visible && !dragging && !menu.Visible)
+                    Native.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+            };
+            VisibleChanged += delegate { topmostTimer.Enabled = docked && Visible; };
 
             SystemEvents.DisplaySettingsChanged += delegate
             {
@@ -1355,21 +1393,133 @@ namespace DiskCikar
 
         const TextFormatFlags TextFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
 
+        // ---- position: the bar is anchored by its top-center point, so it stays put when its width changes.
+        // A null anchor means the default place (top center of the primary screen).
+
+        Point? anchor = PositionStore.Load();
+        bool docked; // sitting on the taskbar
+
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        struct RECT { public int Left, Top, Right, Bottom; }
+
+        // Primary and secondary taskbars that are currently shown.
+        static List<Rectangle> Taskbars()
+        {
+            var list = new List<Rectangle>();
+            foreach (string cls in new[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" })
+            {
+                IntPtr h = IntPtr.Zero;
+                while ((h = FindWindowEx(IntPtr.Zero, h, cls, null)) != IntPtr.Zero)
+                {
+                    RECT r;
+                    if (IsWindowVisible(h) && GetWindowRect(h, out r) && r.Right > r.Left && r.Bottom > r.Top)
+                        list.Add(Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom));
+                }
+            }
+            return list;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+
+        int BarHeight(Rectangle? taskbar)
+        {
+            int h = S(38);
+            if (taskbar.HasValue && taskbar.Value.Width > taskbar.Value.Height) h = Math.Min(h, taskbar.Value.Height - S(6));
+            return Math.Max(S(26), h);
+        }
+
+        // Where the bar goes for a given top-center anchor and width. Snaps into a taskbar it overlaps.
+        Rectangle Place(Point a, int width, out bool onTaskbar)
+        {
+            int h = S(38);
+            var probe = new Rectangle(a.X - width / 2, a.Y, width, h);
+            Point mid = new Point(a.X, a.Y + h / 2);
+            foreach (Rectangle tb in Taskbars())
+            {
+                if (tb.Width <= tb.Height || !tb.Contains(mid)) continue; // horizontal taskbars only
+                int bh = BarHeight(tb);
+                int x = Math.Max(tb.Left + S(2), Math.Min(tb.Right - width - S(2), probe.Left));
+                onTaskbar = true;
+                return new Rectangle(x, tb.Top + (tb.Height - bh) / 2, width, bh);
+            }
+            onTaskbar = false;
+            Rectangle sb = Screen.FromPoint(mid).Bounds;
+            int px = Math.Max(sb.Left, Math.Min(sb.Right - width, probe.Left));
+            int py = Math.Max(sb.Top, Math.Min(sb.Bottom - h, probe.Top));
+            return new Rectangle(px, py, width, h);
+        }
+
         void Relayout()
         {
+            if (dragging) return;
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            Point a = anchor ?? new Point(wa.Left + wa.Width / 2, wa.Top + S(8));
+            if (!SystemInformation.VirtualScreen.Contains(a)) a = new Point(wa.Left + wa.Width / 2, wa.Top + S(8));
+
+            // Lay out the items once to learn the width, then again for the final height.
+            int width = LayoutItems(S(38));
+            bool onTb;
+            Rectangle b = Place(a, width, out onTb);
+            if (b.Height != S(38)) { width = LayoutItems(b.Height); b = Place(a, width, out onTb); }
+            docked = onTb;
+            if (topmostTimer != null) topmostTimer.Enabled = docked && Visible;
+            Bounds = b;
+            Invalidate();
+        }
+
+        int LayoutItems(int h)
+        {
             rects.Clear();
-            int h = S(38), pad = S(4), x = pad;
+            int pad = S(4), x = pad, inset = h >= S(34) ? S(4) : S(2);
             foreach (ExtDisk d in disks)
             {
                 int tw = TextRenderer.MeasureText(ItemText(d), Font, Size.Empty, TextFlags).Width;
                 int w = S(12) + S(14) + S(9) + tw + S(12);
-                rects.Add(new Rectangle(x, S(4), w, h - S(8)));
+                rects.Add(new Rectangle(x, inset, w, h - inset * 2));
                 x += w + S(3);
             }
-            int width = Math.Max(S(60), x - S(3) + pad);
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            Bounds = new Rectangle(wa.Left + (wa.Width - width) / 2, wa.Top + S(8), width, h);
+            return Math.Max(S(60), x - S(3) + pad);
+        }
+
+        // ---- dragging
+
+        bool dragging, pressed;
+        Point pressScreen, pressOrigin;
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            pressed = true;
+            pressScreen = Cursor.Position;
+            pressOrigin = Location;
+        }
+
+        void DragTo(Point cursor)
+        {
+            Point loc = new Point(pressOrigin.X + cursor.X - pressScreen.X, pressOrigin.Y + cursor.Y - pressScreen.Y);
+            int width = LayoutItems(S(38));
+            Point a = new Point(loc.X + width / 2, loc.Y);
+            bool onTb;
+            Rectangle b = Place(a, width, out onTb); // snaps into the taskbar while dragging, so you see where it lands
+            if (onTb) { width = LayoutItems(b.Height); b = Place(a, width, out onTb); }
+            Bounds = b;
             Invalidate();
+        }
+
+        void EndDrag()
+        {
+            dragging = false;
+            anchor = new Point(Left + Width / 2, Top);
+            PositionStore.Save(anchor);
+            Relayout();
+        }
+
+        void ResetPosition()
+        {
+            anchor = null;
+            PositionStore.Save(null);
+            Relayout();
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1428,12 +1578,24 @@ namespace DiskCikar
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            if (pressed && (e.Button & MouseButtons.Left) != 0)
+            {
+                Point c = Cursor.Position;
+                if (!dragging && (Math.Abs(c.X - pressScreen.X) > S(5) || Math.Abs(c.Y - pressScreen.Y) > S(5)))
+                {
+                    dragging = true;
+                    Cursor = Cursors.SizeAll;
+                    tip.SetToolTip(this, null);
+                    hover = -1;
+                }
+                if (dragging) { DragTo(c); return; }
+            }
             int h = HitTest(e.Location);
             Cursor = h >= 0 ? Cursors.Hand : Cursors.Default;
             if (h == hover) return;
             hover = h;
             Invalidate();
-            if (h >= 0) tip.SetToolTip(this, disks[h].FriendlyName + "\nGüvenle çıkarmak için tıkla · seçenekler için sağ tıkla");
+            if (h >= 0) tip.SetToolTip(this, disks[h].FriendlyName + "\nGüvenle çıkarmak için tıkla · taşımak için sürükle · seçenekler için sağ tıkla");
             else tip.SetToolTip(this, null);
         }
 
@@ -1447,6 +1609,11 @@ namespace DiskCikar
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left)
+            {
+                pressed = false;
+                if (dragging) { EndDrag(); Cursor = Cursors.Default; return; }
+            }
             int h = HitTest(e.Location);
             if (h < 0) return;
             if (e.Button == MouseButtons.Left)

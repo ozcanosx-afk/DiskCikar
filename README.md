@@ -31,6 +31,7 @@ Windows'un "Donanımı güvenle kaldır" penceresi çoğu zaman sadece *"aygıt 
 
   Windows çevrimdışı durumunu hatırladığı için disk bir sonraki takılışta Disk Çıkar tarafından otomatik olarak yeniden çevrimiçi yapılır. Çıkarma yine başarısız olursa disk hemen çevrimiçi yapılır.
 - **Net sonuç:** İşlem bitince *"Diski artık fiziksel olarak çıkarabilirsin."* mesajı çıkar.
+- **Taşınabilir düğme:** Çubuğu sürükleyip istediğin yere bırakabilirsin; yeri hatırlanır. Görev çubuğundaki bir boşluğa bırakırsan oraya oturur, görev çubuğunun boyuna uyar ve görev çubuğuna tıklasan da üstte kalır. (Windows 11 görev çubuğuna gerçek düğme eklenmesine izin vermiyor; bu onun yerine geçer.) Sağ tık → *Düğmeyi ekranın üst ortasına geri al* ile varsayılan yere döner.
 - **Sağ tık menüsü:** Bir diskin düğmesini gizle, gizlenenleri geri getir, programı kapat.
 - Çoklu disk ve yüksek DPI desteği, Windows 11 yuvarlak köşeleri.
 
